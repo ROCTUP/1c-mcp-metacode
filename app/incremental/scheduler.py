@@ -21,12 +21,14 @@ import os
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Set, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from graphdb.embedding_service import EmbeddingAvailability
+
+from mcpsrv import index_status, runtime_state
 
 from .extension_scope_cleanup import ExtensionScopeCleanupCoordinator
 from .metadata_sync import MetadataIncrementalSync
@@ -50,6 +52,11 @@ logger = logging.getLogger(__name__)
 
 
 SCHEDULER_LOCK_NAME = "incremental_main"
+_DESCRIPTION_EMBEDDING_DEGRADED_KEY = "embedding:routine_metadata"
+_OBJECT_SUMMARY_EMBEDDING_DEGRADED_KEY = "embedding:object_summary"
+_RECOVERABLE_EMBEDDING_ERRORS = frozenset(
+    {"provider_unavailable", "missing_index", "partial_failure"}
+)
 
 
 @dataclass
@@ -129,6 +136,51 @@ def _log_cycle_boundary(kind: str, **fields: Any) -> None:
     )
 
 
+def _report_error_count(report: IncrementalReport) -> int:
+    count = len(getattr(report, "errors", ()) or ())
+    for child in (getattr(report, "extension_reports", {}) or {}).values():
+        count += _report_error_count(child)
+    return count
+
+
+def _report_changed_count(report: IncrementalReport) -> int:
+    qns = set(getattr(report, "added_qns", ()) or ())
+    qns.update(getattr(report, "changed_qns", ()) or ())
+    qns.update(getattr(report, "deleted_qns", ()) or ())
+    for child in (getattr(report, "extension_reports", {}) or {}).values():
+        qns.update(getattr(child, "added_qns", ()) or ())
+        qns.update(getattr(child, "changed_qns", ()) or ())
+        qns.update(getattr(child, "deleted_qns", ()) or ())
+    return len(qns)
+
+
+def _embedding_recovery_targets(settings_obj: Any) -> tuple[bool, bool]:
+    """Return (description_recovery, object_summary_recovery).
+
+    Recovery is state-driven so a healthy scheduled cycle does not spend a
+    provider request on a heartbeat.  The next cycle probes only after an
+    embedding consumer has published a recoverable terminal state/degradation.
+    """
+    payload = index_status.build_status_payload()
+    tasks = payload.get("background_tasks") or {}
+    embedding_task = tasks.get("EMBEDDING") or {}
+    degraded = runtime_state.get_degraded_reasons()
+
+    descriptions_enabled = bool(
+        getattr(settings_obj, "enable_routine_description_embedding", False)
+        or getattr(settings_obj, "enable_metadata_description_embedding", False)
+    )
+    description_recovery = descriptions_enabled and (
+        str(embedding_task.get("error_code") or "") in _RECOVERABLE_EMBEDDING_ERRORS
+        or _DESCRIPTION_EMBEDDING_DEGRADED_KEY in degraded
+    )
+    object_summary_recovery = bool(
+        getattr(settings_obj, "object_summary_enabled", False)
+        and _OBJECT_SUMMARY_EMBEDDING_DEGRADED_KEY in degraded
+    )
+    return description_recovery, object_summary_recovery
+
+
 class IncrementalLoadingScheduler(threading.Thread):
     """Daemon thread."""
 
@@ -159,6 +211,25 @@ class IncrementalLoadingScheduler(threading.Thread):
             self._main_loop()
         except Exception:
             logger.exception("IncrementalLoadingScheduler crashed")
+            current = index_status.build_status_payload()["background_tasks"][
+                "INCREMENTAL"
+            ]
+            if current["status"] not in {"failed", "skipped"}:
+                generation = index_status.begin(
+                    "INCREMENTAL",
+                    "PREFLIGHT",
+                    "incremental_preflight",
+                    total=1,
+                )
+                index_status.finish(
+                    "INCREMENTAL",
+                    generation,
+                    "failed",
+                    "preflight_failed",
+                    done=1,
+                    total=1,
+                    failed=1,
+                )
 
     # ------------------------------------------------------------------
     # Main loop
@@ -179,13 +250,20 @@ class IncrementalLoadingScheduler(threading.Thread):
 
         # Subsequent cycles only if schedule_enabled.
         if not getattr(self.settings_obj, "incremental_loading_schedule_enabled", False):
+            index_status.set_next_incremental_at(None)
             state.close()
             return
 
         interval_sec = max(
             60, int(self.settings_obj.incremental_loading_interval_minutes * 60)
         )
-        while not self.stop_event.wait(interval_sec):
+        while True:
+            due = datetime.now(timezone.utc) + timedelta(seconds=interval_sec)
+            index_status.set_next_incremental_at(due)
+            if self.stop_event.wait(interval_sec):
+                index_status.set_next_incremental_at(None)
+                break
+            index_status.set_next_incremental_at(None)
             self._cycle(state)
 
         state.close()
@@ -206,6 +284,9 @@ class IncrementalLoadingScheduler(threading.Thread):
         readiness = state.evaluate_artifact_baseline_readiness(current_source)
         if readiness == ArtifactBaselineReadiness.READY:
             return True
+        generation = index_status.begin(
+            "INCREMENTAL", "PREFLIGHT", "incremental_preflight", total=1,
+        )
         if readiness == ArtifactBaselineReadiness.BASELINE_NOT_INITIALIZED:
             logger.error(
                 "Incremental loading aborted: baseline not initialized. "
@@ -225,6 +306,13 @@ class IncrementalLoadingScheduler(threading.Thread):
                 "Incremental loading aborted: artifact baseline incomplete "
                 "(completion stage missing). Run FULL_METADATA_RELOAD=true once."
             )
+        index_status.finish(
+            "INCREMENTAL",
+            generation,
+            "failed",
+            "validation_failed",
+            done=1, total=1, failed=1,
+        )
         return False
 
     # ------------------------------------------------------------------
@@ -248,6 +336,13 @@ class IncrementalLoadingScheduler(threading.Thread):
         cycle_started_at = time.monotonic()
         source = getattr(self.settings_obj, "metadata_source", "txt")
         mode = "scheduled" if include_post_sync_embedding else "startup"
+        description_embedding_recovery = False
+        object_summary_embedding_recovery = False
+        if include_post_sync_embedding:
+            (
+                description_embedding_recovery,
+                object_summary_embedding_recovery,
+            ) = _embedding_recovery_targets(self.settings_obj)
 
         # Acquire lock. Startup-режим с включённым takeover перехватывает свежий lock
         # без ожидания stale_after; scheduled-режим уважает lock как раньше.
@@ -282,6 +377,9 @@ class IncrementalLoadingScheduler(threading.Thread):
             mode=mode,
             source=source,
             project=self.settings_obj.project_name,
+        )
+        generation = index_status.begin(
+            "INCREMENTAL", "SCAN", "incremental_scan", total=None,
         )
         lease = LockLease(state, SCHEDULER_LOCK_NAME, self.owner)
         embedding_repass_needed: set = set()
@@ -319,10 +417,22 @@ class IncrementalLoadingScheduler(threading.Thread):
             report.removed_extension_scopes[:0] = report_prelude.removed_extension_scopes
             embedding_repass_needed |= report.embedding_repass_needed_qns
             lease.heartbeat()
+            metadata_total = _report_changed_count(report)
+            index_status.update(
+                "INCREMENTAL", generation,
+                phase="METADATA", note="incremental_metadata",
+                done=metadata_total, total=metadata_total,
+                failed=_report_error_count(report),
+            )
 
             # XML-специфичная часть: base full-scan → BaseImpact → extension cycle.
             # TXT: sync.run() уже сделал base + extensions внутри _sync_txt_extensions_impl.
             if getattr(self.settings_obj, "metadata_source", "txt") == "xml":
+                index_status.update(
+                    "INCREMENTAL", generation,
+                    phase="XML", note="incremental_xml",
+                    done=0, total=None,
+                )
                 self._run_xml_extensions_phase(
                     state=state,
                     report=report,
@@ -330,15 +440,34 @@ class IncrementalLoadingScheduler(threading.Thread):
                     embedding_repass_needed=embedding_repass_needed,
                     cleanup_coordinator=cleanup_coordinator,
                 )
+                xml_total = _report_changed_count(report)
+                index_status.update(
+                    "INCREMENTAL", generation,
+                    phase="XML", note="incremental_xml",
+                    done=xml_total, total=xml_total,
+                    failed=_report_error_count(report),
+                )
 
             # Phase 2-4: artifacts + post-linking. Запускаются ВНУТРИ scheduler_lock
             # после metadata sync. Heartbeat поддерживается через lease.
-            metadata_qns, routine_doc_ids, artifact_graph_changed = self._run_artifact_phases(
+            index_status.update(
+                "INCREMENTAL", generation,
+                phase="ARTIFACTS", note="incremental_artifacts",
+                done=0, total=None,
+            )
+            (
+                metadata_qns,
+                routine_doc_ids,
+                artifact_graph_changed,
+                artifact_embedding_availability,
+            ) = self._run_artifact_phases(
                 state=state, report=report, lease=lease,
                 embedding_availability=embedding_availability,
                 cleanup_coordinator=cleanup_coordinator,
                 bsl_services=bsl_services,
             )
+            if artifact_embedding_availability is not None:
+                embedding_availability = artifact_embedding_availability
             embedding_repass_needed |= metadata_qns
             stats_refresh_needed = report.has_graph_changes or artifact_graph_changed
 
@@ -356,7 +485,22 @@ class IncrementalLoadingScheduler(threading.Thread):
                 start_accelerator_ensure()
             except Exception as e:  # noqa: BLE001 - reconcile must not fail the cycle
                 logger.warning("Accelerator reconcile skipped: %s", e)
+            errors = _report_error_count(report)
+            index_status.update(
+                "INCREMENTAL", generation,
+                phase="ARTIFACTS", note="incremental_artifacts",
+                done=1, total=1, failed=errors,
+            )
+            if errors:
+                index_status.finish(
+                    "INCREMENTAL", generation, "failed", "partial_failure",
+                )
+            else:
+                index_status.finish("INCREMENTAL", generation, "completed")
         except Exception:
+            index_status.finish(
+                "INCREMENTAL", generation, "failed", "unexpected_error",
+            )
             _log_cycle_boundary(
                 "FAILED",
                 id=cycle_id,
@@ -368,18 +512,78 @@ class IncrementalLoadingScheduler(threading.Thread):
         finally:
             state.release_lock(SCHEDULER_LOCK_NAME, self.owner)
 
+        recovery_indexes_ready = True
+        if (
+            include_post_sync_embedding
+            and (description_embedding_recovery or object_summary_embedding_recovery)
+        ):
+            if embedding_availability is None:
+                embedding_availability = self._probe_embedding_recovery(
+                    description_recovery=description_embedding_recovery,
+                    object_summary_recovery=object_summary_embedding_recovery,
+                )
+            if (
+                embedding_availability is not None
+                and getattr(embedding_availability, "available", False)
+            ):
+                recovery_indexes_ready = self._ensure_recovery_vector_indexes(
+                    embedding_availability,
+                    description_recovery=description_embedding_recovery,
+                    object_summary_recovery=object_summary_embedding_recovery,
+                )
+
         # Post-sync embedding re-passes (without scheduler lock).
         if include_post_sync_embedding:
-            if (
-                routine_doc_ids
-                and getattr(self.settings_obj, "enable_routine_description_embedding", False)
-            ):
-                self._run_post_sync_routine_embedding_pass()
-            if (
-                embedding_repass_needed
-                and getattr(self.settings_obj, "enable_metadata_description_embedding", False)
-            ):
-                self._run_post_sync_embedding_pass()
+            known_unavailable = bool(
+                embedding_availability is not None
+                and getattr(embedding_availability, "enabled", False)
+                and not getattr(embedding_availability, "available", False)
+            )
+            description_work_needed = bool(
+                (
+                    routine_doc_ids
+                    and getattr(self.settings_obj, "enable_routine_description_embedding", False)
+                )
+                or (
+                    embedding_repass_needed
+                    and getattr(self.settings_obj, "enable_metadata_description_embedding", False)
+                )
+            )
+            if description_embedding_recovery:
+                if known_unavailable:
+                    logger.info(
+                        "Post-sync description embedding deferred: recovery "
+                        "probe reported provider unavailable"
+                    )
+                elif embedding_availability is None or not recovery_indexes_ready:
+                    logger.info(
+                        "Scheduled description embedding recovery deferred: "
+                        "availability or vector-index postcondition is not ready"
+                    )
+                else:
+                    self._run_post_sync_embedding_recovery(
+                        embedding_availability=embedding_availability,
+                    )
+            elif description_work_needed and not known_unavailable:
+                if routine_doc_ids and getattr(
+                    self.settings_obj, "enable_routine_description_embedding", False,
+                ):
+                    self._run_post_sync_routine_embedding_pass(
+                        embedding_availability=embedding_availability,
+                    )
+                if embedding_repass_needed and getattr(
+                    self.settings_obj, "enable_metadata_description_embedding", False,
+                ):
+                    self._run_post_sync_embedding_pass(
+                        embedding_availability=embedding_availability,
+                    )
+
+            if getattr(self.settings_obj, "object_summary_enabled", False):
+                self._run_post_sync_object_summary_pass(
+                    state,
+                    report,
+                    embedding_availability=embedding_availability,
+                )
 
             # Актуализация статистики Web Console после успешного scheduled cycle,
             # изменившего Neo4j-граф. Только scheduled-режим: startup one-shot
@@ -524,11 +728,14 @@ class IncrementalLoadingScheduler(threading.Thread):
         Если artifact_manifest для всех scope пуст и phase 1 baseline уже есть,
         логируется явный WARN — пользователю нужен full reload для baseline артефактов.
 
-        Возвращает tuple (metadata_qns, routine_doc_ids, artifact_graph_changed):
+        Возвращает tuple (metadata_qns, routine_doc_ids, artifact_graph_changed,
+        embedding_availability):
         - metadata_qns: множество MetadataObject QN с инвалидированным description_embedding.
         - routine_doc_ids: множество Routine id-ов, которым нужен doc embedding re-pass.
         - artifact_graph_changed: True, если artifact/BSL/post-linking фаза реально изменила
           counted Neo4j-граф (для актуализации статистики Web Console).
+        - embedding_availability: probe, опубликованный BSL indexer-ом в этом цикле, либо
+          входной probe, если BSL его не обновлял.
         """
         # Quick guard — пропустить, если нет ни одного artifact baseline (ни base, ни ext).
         # Это не блокирует первый цикл после full reload (тогда run_base сам создаст baseline).
@@ -541,12 +748,12 @@ class IncrementalLoadingScheduler(threading.Thread):
                 "current state has metadata phase 1 baseline but no artifact_manifest entries. "
                 "Run FULL_METADATA_RELOAD=true once to bootstrap artifact baseline."
             )
-            return set(), set(), False
+            return set(), set(), False, embedding_availability
 
         base_config_name = self._detect_base_config_name(state)
         if not base_config_name:
             logger.info("Phase 2-4: cannot detect base_config_name; skipping")
-            return set(), set(), False
+            return set(), set(), False, embedding_availability
 
         from pathlib import Path as _Path
 
@@ -568,11 +775,11 @@ class IncrementalLoadingScheduler(threading.Thread):
                     base_code_index = CodeFileIndexer.scan(code_dir)
             except Exception:
                 logger.exception("Phase 2-4: base code index scan failed")
-                return set(), set(), False
+                return set(), set(), False, embedding_availability
 
         if base_code_index is None:
             logger.info("Phase 2-4: no base code index available; skipping")
-            return set(), set(), False
+            return set(), set(), False, embedding_availability
 
         data_dir = getattr(self.settings_obj, "data_directory", None)
         # Parse Configuration objects — нужны form workers для `resolve_datapath_bindings`
@@ -644,7 +851,7 @@ class IncrementalLoadingScheduler(threading.Thread):
                     "Phase 2-4: cannot enumerate extension scopes either; "
                     "skipping artifact phases"
                 )
-                return set(), set(), False
+                return set(), set(), False, embedding_availability
         context.blocked_extension_scopes = set(blocked_scopes)
         try:
             ext_scopes = state.list_extension_scopes(source_mode)
@@ -768,10 +975,19 @@ class IncrementalLoadingScheduler(threading.Thread):
         artifact_graph_changed = (
             context.graph_changed() or bool(bsl_changed) or bool(post_linking_changed)
         )
+        bsl_indexer = getattr(context, "bsl_code_search_indexer", None)
+        cycle_availability = (
+            getattr(bsl_indexer, "_embedding_availability", None)
+            if bsl_indexer is not None
+            else None
+        )
+        if cycle_availability is None:
+            cycle_availability = embedding_availability
         return (
             set(context.metadata_embedding_repass_qns),
             set(context.routine_doc_embedding_repass_ids),
             artifact_graph_changed,
+            cycle_availability,
         )
 
     def _parse_configurations_for_artifacts(
@@ -894,14 +1110,114 @@ class IncrementalLoadingScheduler(threading.Thread):
     # Embedding re-pass
     # ------------------------------------------------------------------
 
-    def _run_post_sync_embedding_pass(self) -> None:
+    def _probe_embedding_recovery(
+        self, *, description_recovery: bool, object_summary_recovery: bool,
+    ):
+        """Make the single bounded provider request owned by this recovery cycle."""
+        try:
+            from graphdb.embedding_service import probe_embedding_availability
+
+            logger.info(
+                "Scheduled embedding recovery probe started: descriptions=%s "
+                "object_summary=%s",
+                description_recovery,
+                object_summary_recovery,
+            )
+            availability = probe_embedding_availability()
+            if availability.available:
+                logger.info(
+                    "Scheduled embedding recovery probe succeeded: dimension=%s",
+                    availability.dimension,
+                )
+            else:
+                logger.warning(
+                    "Scheduled embedding recovery probe unavailable (%s); "
+                    "will retry next scheduled cycle",
+                    availability.reason,
+                )
+            return availability
+        except Exception:
+            # A probe implementation/configuration error must not fail metadata
+            # incremental.  The recoverable state remains and retries next cycle.
+            logger.exception("Scheduled embedding recovery probe failed")
+            return None
+
+    def _ensure_recovery_vector_indexes(
+        self,
+        embedding_availability,
+        *,
+        description_recovery: bool,
+        object_summary_recovery: bool,
+    ) -> bool:
+        """Repair vector DDL and verify target indexes are ONLINE."""
+        dimension = getattr(embedding_availability, "dimension", None)
+        if not dimension:
+            logger.warning(
+                "Scheduled embedding recovery cannot ensure vector indexes: "
+                "probe dimension is unavailable"
+            )
+            return False
+        required = []
+        if description_recovery:
+            if getattr(
+                self.settings_obj, "enable_routine_description_embedding", False,
+            ):
+                required.append("vec_routine_doc_description")
+            if getattr(
+                self.settings_obj, "enable_metadata_description_embedding", False,
+            ):
+                required.append("vec_metadataobject_description")
+        if object_summary_recovery:
+            required.append("vec_object_summary_embedding")
+        try:
+            self.loader.create_vector_indexes(dimension=int(dimension))
+            from graphdb.indexes import wait_for_vector_indexes_online
+
+            ready = wait_for_vector_indexes_online(
+                self.loader.driver,
+                required,
+                database=getattr(
+                    self.settings_obj, "neo4j_database", "neo4j",
+                ),
+                timeout_seconds=10.0,
+            )
+            if ready:
+                logger.info(
+                    "Scheduled embedding recovery verified vector indexes ONLINE: %s",
+                    ", ".join(required) or "none",
+                )
+            return ready
+        except Exception:
+            logger.exception("Scheduled embedding recovery vector-index ensure failed")
+            return False
+
+    def _run_post_sync_embedding_recovery(
+        self, *, embedding_availability=None,
+    ) -> None:
+        try:
+            from graphdb.vector_indexer import VectorIndexer
+
+            vi = VectorIndexer(
+                self.loader.driver,
+                embedding_availability=embedding_availability,
+            )
+            asyncio.run(vi.start_indexing())
+        except Exception:
+            logger.exception("Scheduled full embedding recovery failed")
+
+    def _run_post_sync_embedding_pass(
+        self, *, embedding_availability=None,
+    ) -> None:
         try:
             from graphdb.vector_indexer import VectorIndexer
         except Exception:
             logger.warning("VectorIndexer unavailable; skipping post-sync embedding re-pass")
             return
         try:
-            vi = VectorIndexer(self.loader.driver)
+            vi = VectorIndexer(
+                self.loader.driver,
+                embedding_availability=embedding_availability,
+            )
             # Эта обёртка добавлена в фазе 5 (vector_indexer.py).
             if hasattr(vi, "run_metadata_descriptions_pass"):
                 asyncio.run(vi.run_metadata_descriptions_pass(self.settings_obj.project_name))
@@ -913,17 +1229,43 @@ class IncrementalLoadingScheduler(threading.Thread):
         except Exception:
             logger.exception("Post-sync embedding re-pass failed")
 
-    def _run_post_sync_routine_embedding_pass(self) -> None:
+    def _run_post_sync_routine_embedding_pass(
+        self, *, embedding_availability=None,
+    ) -> None:
         try:
             from graphdb.vector_indexer import VectorIndexer
         except Exception:
             logger.warning("VectorIndexer unavailable; skipping routine embedding re-pass")
             return
         try:
-            vi = VectorIndexer(self.loader.driver)
+            vi = VectorIndexer(
+                self.loader.driver,
+                embedding_availability=embedding_availability,
+            )
             asyncio.run(vi.run_routine_descriptions_pass(self.settings_obj.project_name))
         except Exception:
             logger.exception("Post-sync routine embedding re-pass failed")
+
+    def _run_post_sync_object_summary_pass(
+        self,
+        state: IncrementalLoadingState,
+        report: IncrementalReport,
+        *,
+        embedding_availability=None,
+    ) -> bool:
+        """Run bounded object-summary reconciliation outside scheduler_lock."""
+        try:
+            from object_summary.recoil import run_scheduled_object_summary_pass
+            stats = run_scheduled_object_summary_pass(
+                self.loader.driver,
+                state,
+                report,
+                embedding_availability=embedding_availability,
+            )
+            return bool(stats.hash_backfilled or stats.succeeded)
+        except Exception:
+            logger.exception("Post-sync object-summary pass failed")
+            return False
 
 
 def run_incremental_once(

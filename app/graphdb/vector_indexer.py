@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import asyncio
 import dataclasses
+import inspect
 import random
 import time
 from typing import Optional, Union
@@ -19,6 +20,7 @@ from graphdb.embedding_service import (
 from graphdb import embedding_usage_metrics as embedding_metrics
 from graphdb.routine_indexer import RoutineDescriptionIndexer
 from graphdb.metadata_indexer import MetadataObjectDescriptionIndexer
+from mcpsrv import index_status
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,9 @@ class _DescriptionPhaseOutcome:
     total_processed: int
     total_failed: int
     usage: embedding_metrics.EmbeddingUsageStats
+    total: int = 0
+    deferred: int = 0
+    had_error: bool = False
 
 
 class _EmbeddingOutageSignal:
@@ -118,6 +123,9 @@ class VectorIndexer:
         # progress lives in Neo4j and the phase totals in the completion log).
         self._current_phase_round: int = 0
         self._current_phase_max_rounds: int = 0
+        self._status_generation: Optional[int] = None
+        self._status_failed_before_phase: int = 0
+        self._status_deferred_before_phase: int = 0
 
         logger.info(f"VectorIndexer initialized with {self.num_workers} workers")
 
@@ -131,6 +139,13 @@ class VectorIndexer:
         if self.is_running:
             logger.warning("Vector indexing is already running")
             return
+
+        generation = index_status.begin(
+            "EMBEDDING", "PREFLIGHT", "embedding_preflight", total=1,
+        )
+        self._status_generation = generation
+        self._status_failed_before_phase = 0
+        self._status_deferred_before_phase = 0
 
         # EARLY CHECK: Verify that required vector indexes exist BEFORE initializing embedding service
         # This prevents unnecessary errors when embedding model is unavailable at startup
@@ -156,6 +171,11 @@ class VectorIndexer:
                 f"They are recreated automatically on the next startup once the embedding API is "
                 f"available."
             )
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "missing_index",
+                done=1, total=1, failed=1,
+            )
+            self._status_generation = None
             return
 
         # Startup availability short-circuit: a known-unavailable endpoint skips
@@ -168,6 +188,11 @@ class VectorIndexer:
                 avail.reason,
             )
             _set_degraded(f"embedding unavailable: {avail.reason}")
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "provider_unavailable",
+                done=1, total=1, failed=1,
+            )
+            self._status_generation = None
             return
 
         # Fresh outage signal + degraded reasons for this pass (each phase round
@@ -181,25 +206,38 @@ class VectorIndexer:
         total_start_time = time.time()
 
         try:
+            outcomes: list[_DescriptionPhaseOutcome] = []
+
             # Initialize embedding service (singleton)
             self.embedding_service = get_embedding_service()
 
             if self.embedding_service is None:
                 logger.error("Embedding service is not available (embeddings disabled)")
+                index_status.finish(
+                    "EMBEDDING", generation, "failed", "provider_unavailable",
+                    done=1, total=1, failed=1,
+                )
                 return
 
             # Ensure project fingerprint and clear stale embeddings if model/provider changed
             await self._ensure_project_fingerprint()
+            index_status.update("EMBEDDING", generation, done=1, total=1)
 
             self.is_running = True
 
             # Step 1: Index Routine descriptions (if enabled)
             if settings.enable_routine_description_embedding:
-                await self._index_routine_descriptions()
+                outcome = await self._index_routine_descriptions()
+                outcomes.append(outcome)
+                self._status_failed_before_phase += outcome.total_failed
+                self._status_deferred_before_phase += outcome.deferred
 
             # Step 2: Index MetadataObject descriptions (if enabled)
             if settings.enable_metadata_description_embedding:
-                await self._index_metadata_descriptions()
+                outcome = await self._index_metadata_descriptions()
+                outcomes.append(outcome)
+                self._status_failed_before_phase += outcome.total_failed
+                self._status_deferred_before_phase += outcome.deferred
 
             # Calculate total time
             total_elapsed = time.time() - total_start_time
@@ -215,9 +253,29 @@ class VectorIndexer:
                 time_str = f"{seconds}s"
 
             logger.info(f"Sequential vector indexing completed in {time_str} (total: {total_elapsed:.1f}s)")
-            # A worker may have hit a mid-run outage: keep the degraded reason
-            # instead of clearing it as if the pass had fully succeeded.
-            self._finalize_degraded()
+            pass_failed = any(
+                outcome.had_error
+                or outcome.outage_exhausted
+                or outcome.total_failed
+                or outcome.total_processed < outcome.total
+                for outcome in outcomes
+            )
+            # Clear a previous provider outage only after every enabled queue is
+            # complete. A partial pass remains a scheduled recovery target.
+            self._finalize_degraded(pass_complete=not pass_failed)
+            if pass_failed:
+                index_status.finish(
+                    "EMBEDDING",
+                    generation,
+                    "failed",
+                    (
+                        "provider_unavailable"
+                        if any(o.outage_exhausted for o in outcomes)
+                        else "partial_failure"
+                    ),
+                )
+            else:
+                index_status.finish("EMBEDDING", generation, "completed")
 
         except Exception as e:
             if is_embedding_unavailable_error(e):
@@ -229,12 +287,18 @@ class VectorIndexer:
                     reason,
                 )
                 _set_degraded(f"embedding unavailable: {reason}")
+                error_code = "provider_unavailable"
             else:
                 logger.error(f"Failed to start vector indexing: {e}", exc_info=True)
+                error_code = "unexpected_error"
+            index_status.finish(
+                "EMBEDDING", generation, "failed", error_code,
+            )
         finally:
             self.is_running = False
+            self._status_generation = None
 
-    def _finalize_degraded(self) -> None:
+    def _finalize_degraded(self, *, pass_complete: bool) -> None:
         """Set or clear the degraded reason based on this pass's accumulated
         per-phase outage reasons.
 
@@ -251,8 +315,40 @@ class VectorIndexer:
                 combined,
             )
             _set_degraded(f"embedding unavailable: {combined}")
-        else:
+        elif pass_complete:
             _clear_degraded()
+
+    def _finish_known_unavailable(
+        self, generation: int, *, operation: str,
+    ) -> bool:
+        """Short-circuit a scheduled phase using its cycle-owned probe result."""
+        avail = self._embedding_availability
+        if (
+            avail is None
+            or not getattr(avail, "enabled", False)
+            or getattr(avail, "available", True)
+        ):
+            return False
+        logger.warning(
+            "%s skipped: embedding unavailable (%s)",
+            operation,
+            getattr(avail, "reason", "") or "endpoint unreachable",
+        )
+        _set_degraded(
+            f"embedding unavailable: "
+            f"{getattr(avail, 'reason', '') or 'endpoint unreachable'}"
+        )
+        index_status.finish(
+            "EMBEDDING",
+            generation,
+            "failed",
+            "provider_unavailable",
+            done=1,
+            total=1,
+            failed=1,
+        )
+        self._status_generation = None
+        return True
 
     def _description_round_backoff(self) -> float:
         """Backoff (with jitter) applied only between description phase rounds,
@@ -270,6 +366,8 @@ class VectorIndexer:
         worker_cls,
         workers_attr: str,
         task_name_prefix: str,
+        status_phase: str = "",
+        status_note: str = "",
     ) -> _DescriptionPhaseOutcome:
         """Run one description phase as a sequence of outer rounds.
 
@@ -293,8 +391,34 @@ class VectorIndexer:
         rounds_run = 0
         outage_exhausted = False
         outage_reason = ""
+        phase_total: Optional[int] = None
+        had_error = False
 
         self._current_phase_max_rounds = max_rounds
+
+        def _count_worker(worker) -> int:
+            count_fn = worker.get_total_count
+            try:
+                supports_strict = (
+                    "raise_on_error" in inspect.signature(count_fn).parameters
+                )
+            except (TypeError, ValueError):
+                supports_strict = True
+            if supports_strict:
+                return int(count_fn(raise_on_error=True))
+            return int(count_fn())
+
+        if self._status_generation is not None:
+            index_status.update(
+                "EMBEDDING",
+                self._status_generation,
+                phase=status_phase,
+                note=status_note,
+                done=0,
+                total=None,
+                failed=self._status_failed_before_phase,
+                deferred=self._status_deferred_before_phase,
+            )
 
         for round_idx in range(1, max_rounds + 1):
             rounds_run = round_idx
@@ -318,6 +442,54 @@ class VectorIndexer:
             # Expose the current round's workers for live status.
             setattr(self, workers_attr, workers)
 
+            if phase_total is None:
+                # Exact pre-count happens before any worker batch. The sum of
+                # hash partitions is the stable denominator for every retry
+                # round in this phase.
+                partition_totals = [
+                    _count_worker(worker)
+                    for worker in workers
+                ]
+                phase_total = sum(partition_totals)
+                for worker, worker_total in zip(workers, partition_totals):
+                    if hasattr(worker, "total_to_index"):
+                        worker.total_to_index = worker_total
+                if self._status_generation is not None:
+                    index_status.update(
+                        "EMBEDDING",
+                        self._status_generation,
+                        phase=status_phase,
+                        note=status_note,
+                        done=0,
+                        total=phase_total,
+                        failed=self._status_failed_before_phase,
+                        deferred=self._status_deferred_before_phase,
+                    )
+
+            processed_before_round = total_processed
+
+            def _publish_live_progress() -> None:
+                if self._status_generation is None:
+                    return
+                live_processed = processed_before_round + sum(
+                    int(getattr(worker, "total_processed", 0) or 0)
+                    for worker in workers
+                )
+                index_status.update(
+                    "EMBEDDING",
+                    self._status_generation,
+                    phase=status_phase,
+                    note=status_note,
+                    done=min(int(phase_total or 0), live_processed),
+                    total=int(phase_total or 0),
+                    failed=self._status_failed_before_phase,
+                    deferred=self._status_deferred_before_phase,
+                )
+
+            for worker in workers:
+                if hasattr(worker, "progress_callback"):
+                    worker.progress_callback = _publish_live_progress
+
             logger.info(f"{phase_label} round {round_idx}/{max_rounds} started")
             tasks = [
                 asyncio.create_task(
@@ -336,6 +508,24 @@ class VectorIndexer:
                 phase_usage.add(worker.embedding_usage)
             total_processed += sum(w.total_processed for w in workers)
             total_failed += sum(w.total_failed for w in workers)
+            had_error = had_error or any(
+                bool(getattr(worker, "had_error", False)) for worker in workers
+            )
+            if self._status_generation is not None:
+                index_status.update(
+                    "EMBEDDING",
+                    self._status_generation,
+                    phase=status_phase,
+                    note=status_note,
+                    done=min(
+                        int(phase_total or 0),
+                        total_processed,
+                    ),
+                    total=int(phase_total or 0),
+                    # Retry-round failures are attempts, not terminal items.
+                    failed=self._status_failed_before_phase,
+                    deferred=self._status_deferred_before_phase,
+                )
 
             if not round_outage.hit:
                 logger.info(
@@ -360,6 +550,42 @@ class VectorIndexer:
                 f"{phase_label} exhausted {max_rounds}/{max_rounds} rounds due to "
                 f"embedding outage ({round_outage.reason}); remaining descriptions "
                 f"deferred to next pass"
+            )
+
+        total = int(phase_total or 0)
+        attempt_failures = total_failed
+        fallback_remaining = max(0, total - min(total, total_processed))
+        try:
+            remaining = sum(
+                _count_worker(worker)
+                for worker in workers
+            )
+        except Exception:
+            had_error = True
+            remaining = fallback_remaining
+        remaining = min(total, max(0, remaining))
+        # Only unresolved failures are public. An item recovered by a later
+        # outage retry is not counted as failed.
+        total_failed = min(attempt_failures, remaining)
+        deferred = max(0, remaining - total_failed)
+        total_processed = min(
+            total, max(total_processed, total - remaining),
+        )
+        done = total
+        if remaining and not outage_exhausted and not total_failed:
+            # A clean worker return with an unresolved pre-counted remainder is
+            # still an incomplete pass (for example a swallowed fetch error).
+            had_error = True
+        if self._status_generation is not None:
+            index_status.update(
+                "EMBEDDING",
+                self._status_generation,
+                phase=status_phase,
+                note=status_note,
+                done=done,
+                total=total,
+                failed=self._status_failed_before_phase + total_failed,
+                deferred=self._status_deferred_before_phase + deferred,
             )
 
         phase_elapsed = time.time() - phase_start_time
@@ -389,26 +615,29 @@ class VectorIndexer:
             max_rounds=max_rounds,
             outage_exhausted=outage_exhausted,
             outage_reason=outage_reason,
+            total=total,
             total_processed=total_processed,
             total_failed=total_failed,
+            deferred=deferred,
+            had_error=had_error,
             usage=phase_usage,
         )
 
-    async def _index_routine_descriptions(self) -> None:
+    async def _index_routine_descriptions(self) -> _DescriptionPhaseOutcome:
         """Index routine descriptions across outer rounds (multiple workers)."""
         logger.info("Phase 1: Starting routine description indexing")
-        try:
-            outcome = await self._run_description_phase_rounds(
-                phase_label="Phase 1: Routine description indexing",
-                worker_kind_label="routine description embedding",
-                worker_cls=RoutineDescriptionIndexer,  # module global -> monkeypatch-friendly
-                workers_attr="routine_workers",
-                task_name_prefix="routine_worker",
-            )
-            if outcome.outage_exhausted:
-                self._description_outage_reasons.append(f"routine: {outcome.outage_reason}")
-        except Exception as e:
-            logger.error(f"Failed during routine description indexing: {e}", exc_info=True)
+        outcome = await self._run_description_phase_rounds(
+            phase_label="Phase 1: Routine description indexing",
+            worker_kind_label="routine description embedding",
+            worker_cls=RoutineDescriptionIndexer,  # module global -> monkeypatch-friendly
+            workers_attr="routine_workers",
+            task_name_prefix="routine_worker",
+            status_phase="ROUTINE",
+            status_note="embedding_routine",
+        )
+        if outcome.outage_exhausted:
+            self._description_outage_reasons.append(f"routine: {outcome.outage_reason}")
+        return outcome
 
     async def run_routine_descriptions_pass(self, project_name: str) -> None:
         """Public entry-point для post-sync routine doc embedding re-pass (scheduler).
@@ -420,21 +649,77 @@ class VectorIndexer:
         if not settings.enable_routine_description_embedding:
             logger.info("run_routine_descriptions_pass: feature disabled, skipping")
             return
+        generation = index_status.begin(
+            "EMBEDDING", "PREFLIGHT", "embedding_preflight", total=1,
+        )
+        self._status_generation = generation
+        self._status_failed_before_phase = 0
+        self._status_deferred_before_phase = 0
         if not self._check_vector_index_exists("vec_routine_doc_description"):
             logger.warning(
                 "run_routine_descriptions_pass: vec_routine_doc_description index missing; "
                 "skipping post-sync routine embedding re-pass"
             )
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "missing_index",
+                done=1, total=1, failed=1,
+            )
+            self._status_generation = None
             return
-        if self.embedding_service is None:
-            self.embedding_service = get_embedding_service()
+        if self._finish_known_unavailable(
+            generation, operation="run_routine_descriptions_pass",
+        ):
+            return
+        try:
+            if self.embedding_service is None:
+                self.embedding_service = get_embedding_service()
+        except Exception:
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "unexpected_error",
+                done=1, total=1, failed=1,
+            )
+            self._status_generation = None
+            raise
         if self.embedding_service is None:
             logger.warning("run_routine_descriptions_pass: embedding service unavailable")
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "provider_unavailable",
+                done=1, total=1, failed=1,
+            )
+            self._status_generation = None
             return
         self._outage = _EmbeddingOutageSignal()
         self._description_outage_reasons = []
-        await self._index_routine_descriptions()
-        self._finalize_degraded()
+        index_status.update("EMBEDDING", generation, done=1, total=1)
+        try:
+            outcome = await self._index_routine_descriptions()
+            phase_failed = (
+                outcome.had_error
+                or outcome.outage_exhausted
+                or outcome.total_failed
+                or outcome.total_processed < outcome.total
+            )
+            self._finalize_degraded(pass_complete=not phase_failed)
+            if phase_failed:
+                index_status.finish(
+                    "EMBEDDING",
+                    generation,
+                    "failed",
+                    (
+                        "provider_unavailable"
+                        if outcome.outage_exhausted
+                        else "partial_failure"
+                    ),
+                )
+            else:
+                index_status.finish("EMBEDDING", generation, "completed")
+        except Exception:
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "unexpected_error",
+            )
+            raise
+        finally:
+            self._status_generation = None
 
     async def run_metadata_descriptions_pass(self, project_name: str) -> None:
         """Public entry-point для post-sync metadata embedding re-pass (scheduler).
@@ -448,41 +733,97 @@ class VectorIndexer:
         if not settings.enable_metadata_description_embedding:
             logger.info("run_metadata_descriptions_pass: feature disabled, skipping")
             return
+        generation = index_status.begin(
+            "EMBEDDING", "PREFLIGHT", "embedding_preflight", total=1,
+        )
+        self._status_generation = generation
+        self._status_failed_before_phase = 0
+        self._status_deferred_before_phase = 0
         if not self._check_vector_index_exists("vec_metadataobject_description"):
             logger.warning(
                 "run_metadata_descriptions_pass: vec_metadataobject_description index missing; "
                 "skipping post-sync embedding re-pass"
             )
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "missing_index",
+                done=1, total=1, failed=1,
+            )
+            self._status_generation = None
             return
-        if self.embedding_service is None:
-            self.embedding_service = get_embedding_service()
+        if self._finish_known_unavailable(
+            generation, operation="run_metadata_descriptions_pass",
+        ):
+            return
+        try:
+            if self.embedding_service is None:
+                self.embedding_service = get_embedding_service()
+        except Exception:
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "unexpected_error",
+                done=1, total=1, failed=1,
+            )
+            self._status_generation = None
+            raise
         if self.embedding_service is None:
             logger.warning("run_metadata_descriptions_pass: embedding service unavailable")
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "provider_unavailable",
+                done=1, total=1, failed=1,
+            )
+            self._status_generation = None
             return
         self._outage = _EmbeddingOutageSignal()
         self._description_outage_reasons = []
-        await self._index_metadata_descriptions()
-        self._finalize_degraded()
+        index_status.update("EMBEDDING", generation, done=1, total=1)
+        try:
+            outcome = await self._index_metadata_descriptions()
+            phase_failed = (
+                outcome.had_error
+                or outcome.outage_exhausted
+                or outcome.total_failed
+                or outcome.total_processed < outcome.total
+            )
+            self._finalize_degraded(pass_complete=not phase_failed)
+            if phase_failed:
+                index_status.finish(
+                    "EMBEDDING",
+                    generation,
+                    "failed",
+                    (
+                        "provider_unavailable"
+                        if outcome.outage_exhausted
+                        else "partial_failure"
+                    ),
+                )
+            else:
+                index_status.finish("EMBEDDING", generation, "completed")
+        except Exception:
+            index_status.finish(
+                "EMBEDDING", generation, "failed", "unexpected_error",
+            )
+            raise
+        finally:
+            self._status_generation = None
 
-    async def _index_metadata_descriptions(self) -> None:
+    async def _index_metadata_descriptions(self) -> _DescriptionPhaseOutcome:
         """Index metadata object descriptions across outer rounds (multiple workers).
 
         Each round gets its own fresh outage signal, so a prior routine-phase
         outage never suppresses this phase.
         """
         logger.info("Phase 2: Starting MetadataObject description indexing")
-        try:
-            outcome = await self._run_description_phase_rounds(
-                phase_label="Phase 2: MetadataObject description indexing",
-                worker_kind_label="MetadataObject description embedding",
-                worker_cls=MetadataObjectDescriptionIndexer,  # module global -> monkeypatch-friendly
-                workers_attr="metadata_workers",
-                task_name_prefix="metadata_worker",
-            )
-            if outcome.outage_exhausted:
-                self._description_outage_reasons.append(f"metadata: {outcome.outage_reason}")
-        except Exception as e:
-            logger.error(f"Failed during MetadataObject description indexing: {e}", exc_info=True)
+        outcome = await self._run_description_phase_rounds(
+            phase_label="Phase 2: MetadataObject description indexing",
+            worker_kind_label="MetadataObject description embedding",
+            worker_cls=MetadataObjectDescriptionIndexer,  # module global -> monkeypatch-friendly
+            workers_attr="metadata_workers",
+            task_name_prefix="metadata_worker",
+            status_phase="METADATA",
+            status_note="embedding_metadata",
+        )
+        if outcome.outage_exhausted:
+            self._description_outage_reasons.append(f"metadata: {outcome.outage_reason}")
+        return outcome
 
     def _check_vector_index_exists(self, index_name: str) -> bool:
         """
@@ -495,26 +836,21 @@ class VectorIndexer:
             True if index exists, False otherwise
         """
         try:
-            with self.driver.session(database=settings.neo4j_database) as session:
-                result = session.run(
-                    """
-                    SHOW INDEXES YIELD name, type
-                    WHERE name = $index_name AND type = 'VECTOR'
-                    RETURN count(*) as exists
-                    """,
-                    index_name=index_name
-                )
-                record = result.single()
-                exists = record['exists'] > 0 if record else False
+            from graphdb.indexes import wait_for_vector_indexes_online
 
-                if exists:
-                    logger.info(f"Vector index '{index_name}' exists")
-                else:
-                    logger.warning(f"Vector index '{index_name}' does not exist")
-
-                return exists
+            online = wait_for_vector_indexes_online(
+                self.driver,
+                [index_name],
+                database=settings.neo4j_database,
+                timeout_seconds=5.0,
+            )
+            if online:
+                logger.info("Vector index '%s' is ONLINE", index_name)
+            else:
+                logger.warning("Vector index '%s' is not ONLINE", index_name)
+            return online
         except Exception as e:
-            logger.error(f"Failed to check vector index existence: {e}", exc_info=True)
+            logger.error(f"Failed to check vector index readiness: {e}", exc_info=True)
             return False
 
     def _recreate_vector_indexes_if_needed(self) -> None:
@@ -571,7 +907,11 @@ class VectorIndexer:
             await worker.run()
 
         except Exception as e:
+            worker.had_error = True
             if is_embedding_unavailable_error(e):
+                outage = getattr(worker, "_outage", None)
+                if outage is not None and hasattr(outage, "signal"):
+                    outage.signal(format_embedding_error(e))
                 # Expected outage that escaped the worker's own quiet handling:
                 # one warning, no traceback. The outage signal / _finalize_degraded
                 # carries the degraded state; the exception is swallowed as before.

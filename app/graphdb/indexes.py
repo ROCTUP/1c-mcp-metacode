@@ -490,6 +490,61 @@ def ensure_vector_index(session, index_name: str, dimension: int) -> str:
     return action
 
 
+def vector_index_states(
+    driver, index_names: List[str], *, database: Optional[str] = None,
+) -> Dict[str, str]:
+    """Return Neo4j states for the requested vector indexes."""
+    if not index_names:
+        return {}
+    with driver.session(database=database or settings.neo4j_database) as session:
+        rows = session.run(
+            """
+            SHOW INDEXES YIELD name, type, state
+            WHERE type = 'VECTOR' AND name IN $index_names
+            RETURN name, state
+            """,
+            index_names=list(index_names),
+        )
+        return {
+            str(row["name"]): str(row["state"] or "").upper()
+            for row in rows
+        }
+
+
+def wait_for_vector_indexes_online(
+    driver,
+    index_names: List[str],
+    *,
+    database: Optional[str] = None,
+    timeout_seconds: float = 10.0,
+    poll_seconds: float = 0.25,
+) -> bool:
+    """Wait briefly for all requested indexes to exist and reach ONLINE."""
+    wanted = list(dict.fromkeys(index_names))
+    if not wanted:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    states: Dict[str, str] = {}
+    while True:
+        try:
+            states = vector_index_states(
+                driver, wanted, database=database,
+            )
+        except Exception as exc:
+            logger.warning("Could not verify vector index states: %s", exc)
+            return False
+        if all(states.get(name) == "ONLINE" for name in wanted):
+            return True
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "Vector indexes not ONLINE after %.1fs: %s",
+                timeout_seconds,
+                {name: states.get(name, "MISSING") for name in wanted},
+            )
+            return False
+        time.sleep(max(0.01, float(poll_seconds)))
+
+
 class IndexManagementMixin:
     """DDL helpers for constraints and indexes."""
 
@@ -809,7 +864,7 @@ class IndexManagementMixin:
 
     def create_vector_indexes(
         self, *, use_startup_probe: bool = False, dimension: Optional[int] = None,
-    ) -> None:
+    ) -> Dict[str, str]:
         """Creates vector indexes based on configured embedding model.
 
         use_startup_probe forwards to get_embedding_dimension_from_config so the
@@ -825,7 +880,7 @@ class IndexManagementMixin:
 
         if dimension is None:
             logger.info("Skipping vector index creation - embeddings not configured or disabled")
-            return
+            return {}
 
         with self.driver.session(database=settings.neo4j_database) as session:
             # Build list of indexes to create based on enabled features
@@ -841,11 +896,16 @@ class IndexManagementMixin:
 
             if not index_names:
                 logger.info("No vector indexes to create (all embedding features disabled)")
-                return
+                return {}
 
             logger.info(f"Ensuring vector indexes: {', '.join(index_names)} (dimension={dimension})")
+            outcomes: Dict[str, str] = {}
             for index_name in index_names:
                 try:
-                    ensure_vector_index(session, index_name, dimension)
+                    outcomes[index_name] = ensure_vector_index(
+                        session, index_name, dimension,
+                    )
                 except Neo4jError as e:
                     logger.warning(f"Could not create vector index {index_name}: {e}")
+                    outcomes[index_name] = "failed"
+            return outcomes

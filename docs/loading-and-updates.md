@@ -109,6 +109,13 @@ docker compose up -d --force-recreate <имя-сервиса>
 
 Инкрементальная загрузка сравнивает текущие выгрузки с сохранённым состоянием и применяет только
 дельту: добавленные, изменённые и удалённые объекты, формы, модули, права и т.д.
+Текущее состояние конвейеров INCREMENTAL / EMBEDDING / BSL / OBJECT_SUMMARY доступно через
+`GET /status` и инструмент `get_indexing_status`. Если эмбеддинг-провайдер был недоступен,
+следующий scheduled-цикл делает один ограниченный recovery-probe (`EMBEDDING_STARTUP_PROBE_TIMEOUT_SECONDS`)
+и поднимает vector-индексы, не устраивая heartbeat на здоровом процессе.
+После записи дельты узкий object-summary pass (recoil) может создать сводки у новых
+объектов и, при `OBJECT_SUMMARY_REGENERATE_ON_OBJECT_CHANGE=true`, обновить устаревшие
+по `object_hash`. Retry и пауза канала хранятся в incremental SQLite.
 
 ### Full reconcile
 

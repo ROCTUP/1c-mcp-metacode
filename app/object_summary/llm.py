@@ -32,8 +32,65 @@ from .contract import (
 logger = logging.getLogger(__name__)
 
 
+GLOBAL_LLM_ERROR_CLASSES = frozenset({"billing", "auth", "provider", "configuration"})
+
+
+def _exception_status_code(exc: Exception) -> Optional[int]:
+    value = getattr(exc, "status_code", None)
+    if value is None:
+        response = getattr(exc, "response", None)
+        value = getattr(response, "status_code", None)
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_llm_exception(exc: Exception) -> tuple[str, Optional[int]]:
+    """Classify failures into object-local or channel-wide categories."""
+    status = _exception_status_code(exc)
+    text = f"{exc!r} {exc}".lower()
+    if status == 402 or any(
+        token in text
+        for token in (
+            "insufficient credit", "insufficient fund", "payment required",
+            "credits exhausted", "balance is too low",
+        )
+    ):
+        return "billing", status
+    if status in {401, 403} or any(
+        token in text for token in ("invalid api key", "incorrect api key", "unauthorized")
+    ):
+        return "auth", status
+    if status == 429 or status is not None and status >= 500 or any(
+        token in text
+        for token in (
+            "rate limit", "timeout", "timed out", "temporar", "overload",
+            "connection", "service unavailable",
+        )
+    ):
+        return "provider", status
+    if any(
+        token in text
+        for token in ("model not found", "unknown model", "invalid model", "not configured")
+    ):
+        return "configuration", status
+    # Context length / bad request depends on this object's generated profile.
+    if status in {400, 413, 422}:
+        return "object", status
+    return "provider", status
+
+
 class ObjectSummaryLLMError(RuntimeError):
-    """Raised when the LLM call could not be completed within the retry budget."""
+    """LLM failure with a stable category for retry/circuit-breaker policy."""
+
+    def __init__(
+        self, message: str, *, error_class: str = "provider",
+        status_code: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_class = error_class
+        self.status_code = status_code
 
 
 @dataclass
@@ -118,10 +175,13 @@ class ObjectSummaryLLM:
         )
 
     def _is_transient(self, exc: Exception) -> bool:
-        text = repr(exc).lower()
-        return any(
-            tok in text
-            for tok in ("rate limit", "timeout", "timed out", "temporar", "overload", "connection", "503", "502", "504")
+        error_class, status = classify_llm_exception(exc)
+        return error_class == "provider" and (
+            status == 429 or status is not None and status >= 500
+            or any(
+                token in repr(exc).lower()
+                for token in ("timeout", "timed out", "temporar", "overload", "connection")
+            )
         )
 
     def _sleep_backoff(self, attempt: int) -> None:
@@ -156,14 +216,25 @@ class ObjectSummaryLLM:
                 last_error = exc
                 if attempt >= self.max_retries or not self._is_transient(exc):
                     logger.error("ObjectSummaryLLM call failed (attempt %d/%d): %s", attempt, self.max_retries, exc)
-                    raise ObjectSummaryLLMError(str(exc)) from exc
+                    error_class, status_code = classify_llm_exception(exc)
+                    raise ObjectSummaryLLMError(
+                        str(exc), error_class=error_class, status_code=status_code,
+                    ) from exc
                 logger.warning(
                     "ObjectSummaryLLM transient error (attempt %d/%d), retrying: %s",
                     attempt, self.max_retries, exc,
                 )
                 self._sleep_backoff(attempt)
         else:  # pragma: no cover - defensive
-            raise ObjectSummaryLLMError(str(last_error) if last_error else "unknown error")
+            if last_error is not None:
+                error_class, status_code = classify_llm_exception(last_error)
+            else:
+                error_class, status_code = "provider", None
+            raise ObjectSummaryLLMError(
+                str(last_error) if last_error else "unknown error",
+                error_class=error_class,
+                status_code=status_code,
+            )
 
         elapsed = time.perf_counter() - started
 
@@ -172,7 +243,13 @@ class ObjectSummaryLLM:
         except (AttributeError, IndexError) as exc:
             raise ObjectSummaryLLMError(f"LLM response has no choices: {exc}") from exc
 
-        validated = validate_summary(content)
+        try:
+            validated = validate_summary(content)
+        except Exception as exc:
+            raise ObjectSummaryLLMError(
+                str(exc) or exc.__class__.__name__,
+                error_class="object",
+            ) from exc
 
         usage = LLMUsage()
         cost_amount: Optional[float] = None

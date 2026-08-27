@@ -3475,6 +3475,10 @@ class BslCodeSearchSync:
         if avail is None:
             from graphdb.embedding_service import probe_embedding_availability
             probe = probe_embedding_availability()
+            # Publish the cycle-owned result back on the shared indexer so the
+            # scheduler can reuse it for description/object-summary recovery.
+            indexer._embedding_availability = probe
+            avail = probe
             if not probe.available:
                 logger.info(
                     "BslCodeSearchSync: Phase B recovery skipped, embedding "

@@ -369,19 +369,22 @@ def any_embedding_feature_enabled() -> bool:
 
 
 def probe_embedding_availability() -> EmbeddingAvailability:
-    """Bounded startup probe of embedding availability without touching the singleton.
+    """Bounded availability probe without touching the shared singleton.
 
     Builds a transient EmbeddingService with a short timeout, a single attempt
     and model-info detection disabled, then issues one small fingerprint embed.
-    Never raises: a dead/slow endpoint returns available=False with a short
-    reason. When enabled features are all off, no service is constructed.
+    Used once at startup and by scheduled recovery only while a pipeline is
+    failed/degraded. Never raises: a dead/slow endpoint returns available=False
+    with a short reason. When enabled features are all off, no service is built.
     """
     if not any_embedding_feature_enabled():
         return EmbeddingAvailability(
             enabled=False, available=False, dimension=None,
             reason="embedding features disabled",
         )
-    probe_timeout = float(getattr(settings, "embedding_startup_probe_timeout_seconds", 10.0) or 10.0)
+    probe_timeout = float(
+        getattr(settings, "embedding_startup_probe_timeout_seconds", 30.0) or 30.0
+    )
     try:
         service = EmbeddingService(
             timeout_seconds=probe_timeout, max_retries=1, detect_context_via_api=False,

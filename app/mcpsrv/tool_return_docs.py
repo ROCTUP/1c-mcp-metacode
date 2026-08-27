@@ -1810,6 +1810,58 @@ TOOL_RETURN_DOCS: Dict[str, Dict[str, Any]] = {
         ],
         "notes": ["include_summary управляет объемом поля summary в результатах поиска."],
     },
+    "get_indexing_status": {
+        "summary": "Возвращает process-local статус четырёх индексных пайплайнов Metacode без обращений к хранилищам.",
+        "returns": [
+            {
+                "case": "Текущий снимок registry",
+                "shape": "object",
+                "fields": [
+                    field("any_running", "boolean", "true, если хотя бы один пайплайн сейчас выполняется."),
+                    field("next_incremental_at", "string", "UTC timestamp следующего scheduled INCREMENTAL-прохода.", "Только пока scheduler ждёт следующий цикл."),
+                    field("background_tasks", "object", "Ровно четыре ключа: INCREMENTAL, EMBEDDING, BSL и OBJECT_SUMMARY."),
+                    field("background_tasks.<pipeline>.status", "string", "pending, running, completed, failed или skipped."),
+                    field("background_tasks.<pipeline>.phase", "string", "Безопасный ярлык текущей фазы."),
+                    field("background_tasks.<pipeline>.done", "integer", "Количество terminal items текущей фазы."),
+                    field("background_tasks.<pipeline>.total", "integer|null", "Точный denominator или null, пока он неизвестен."),
+                    field("background_tasks.<pipeline>.total_known", "boolean", "Признак точного denominator."),
+                    field("background_tasks.<pipeline>.progress", "string", "Централизованная строка вида S1 500/3000 или SCAN 500/?."),
+                    field("background_tasks.<pipeline>.note", "string", "Allowlisted пояснение без путей, QN и provider details."),
+                    field("background_tasks.<pipeline>.failed", "integer", "Количество неуспешных terminal items."),
+                    field("background_tasks.<pipeline>.deferred", "integer", "Количество отложенных items; для неизвестного backlog может быть нижней границей."),
+                    field("background_tasks.<pipeline>.error_code", "string", "Allowlisted машинный код ошибки или пустая строка."),
+                    field("background_tasks.<pipeline>.started_at", "string|null", "UTC timestamp начала текущего прохода."),
+                    field("background_tasks.<pipeline>.updated_at", "string|null", "UTC timestamp последнего изменения."),
+                    field("background_tasks.<pipeline>.finished_at", "string|null", "UTC timestamp terminal outcome."),
+                ],
+            }
+        ],
+        "examples": [
+            {
+                "case": "Один пайплайн выполняется",
+                "json": {
+                    "any_running": True,
+                    "background_tasks": {
+                        "INCREMENTAL": {
+                            "status": "running", "phase": "SCAN", "done": 500,
+                            "total": None, "total_known": False,
+                            "progress": "SCAN 500/?", "note": "поиск изменённых файлов",
+                            "failed": 0, "deferred": 0, "error_code": "",
+                            "started_at": "2026-08-21T00:00:00Z",
+                            "updated_at": "2026-08-21T00:01:00Z", "finished_at": None,
+                        },
+                        "EMBEDDING": {"status": "pending"},
+                        "BSL": {"status": "pending"},
+                        "OBJECT_SUMMARY": {"status": "pending"},
+                    },
+                },
+            }
+        ],
+        "notes": [
+            "Payload логически совпадает с неаутентифицированным GET /status.",
+            "RERANK намеренно отсутствует.",
+        ],
+    },
     "get_tool_return_schema": {
         "summary": "Возвращает вложенную schema полей ответа указанного MCP tool, скомпилированную из документации.",
         "returns": [

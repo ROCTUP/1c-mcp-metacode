@@ -9047,6 +9047,17 @@ limit_per_section: max items per element type per change direction.
 # Entry point: register_tools(mcp, load_bsl)
 # ---------------------------------------------------------------------------
 
+def get_indexing_status() -> str:
+    """Return the current status of all Metacode indexing pipelines.
+
+The snapshot is process-local and does not query Neo4j or the filesystem.
+It always contains INCREMENTAL, EMBEDDING, BSL and OBJECT_SUMMARY.
+"""
+    from .index_status import build_status_payload
+
+    return _fmt_dict(build_status_payload())
+
+
 def get_tool_return_schema(tool_name: str) -> str:
     """Return the documented return schema of the specified MCP tool.
 
@@ -9073,6 +9084,7 @@ def _register_metadata_tools(mcp) -> None:
         find_metadata_usages,
         get_metadata_element_type,
         find_predefined_values,
+        get_indexing_status,
         get_tool_return_schema,
     ]
     for _fn in _top_level_tools:

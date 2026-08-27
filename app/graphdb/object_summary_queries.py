@@ -83,6 +83,31 @@ def count_generation_candidates(
         return int(rec["n"]) if rec else 0
 
 
+def get_generation_objects_by_qns(
+    driver, *, project_name: str, qualified_names: Iterable[str],
+) -> List[Dict[str, Any]]:
+    """Return a finite identity/path snapshot for explicit refresh candidates."""
+    qns = sorted({str(qn) for qn in qualified_names if str(qn or "").strip()})
+    if not qns:
+        return []
+    with driver.session(database=settings.neo4j_database) as session:
+        rows = session.run(
+            """
+            MATCH (m:MetadataObject)
+            WHERE m.project_name = $project_name
+              AND m.qualified_name IN $qns
+            RETURN m.qualified_name AS qualified_name,
+                   m.category_name AS category,
+                   m.name AS name,
+                   m.config_name AS config_name,
+                   m.object_summary_path AS object_summary_path
+            ORDER BY m.qualified_name
+            """,
+            project_name=project_name, qns=qns,
+        )
+        return [dict(row) for row in rows]
+
+
 def list_objects_with_summary_path(
     driver, *, project_name: str, batch_size: int = 500,
 ) -> Iterable[Dict[str, Any]]:
@@ -141,6 +166,71 @@ def list_objects_needing_summary_embedding(
             project_name=project_name, limit=int(limit),
         )
         return [dict(r) for r in rows]
+
+
+def list_objects_needing_summary_embedding_by_qns(
+    driver, *, project_name: str, qualified_names: Iterable[str],
+) -> List[Dict[str, Any]]:
+    """Finite S2 snapshot for summaries published by one scheduled pass."""
+    qns = sorted({str(qn) for qn in qualified_names if str(qn or "").strip()})
+    if not qns:
+        return []
+    with driver.session(database=settings.neo4j_database) as session:
+        rows = session.run(
+            """
+            MATCH (m:MetadataObject)
+            WHERE m.project_name = $project_name
+              AND m.qualified_name IN $qns
+              AND m.object_summary_path IS NOT NULL
+              AND m.object_summary_path <> ''
+              AND m.object_summary_embedding IS NULL
+            RETURN m.qualified_name AS qualified_name,
+                   m.category_name AS category,
+                   m.name AS name,
+                   m.config_name AS config_name,
+                   m.object_summary_path AS path
+            ORDER BY m.qualified_name
+            """,
+            project_name=project_name, qns=qns,
+        )
+        return [dict(row) for row in rows]
+
+
+def list_objects_needing_summary_embedding_rotating(
+    driver, *, project_name: str, after_qn: str, limit: int,
+) -> List[Dict[str, Any]]:
+    """Bounded fair scan with wrap-around, preventing poison-head starvation."""
+    size = max(1, int(limit))
+
+    def _fetch(operator: str, cursor: str, fetch_limit: int) -> List[Dict[str, Any]]:
+        with driver.session(database=settings.neo4j_database) as session:
+            rows = session.run(
+                f"""
+                MATCH (m:MetadataObject)
+                WHERE m.project_name = $project_name
+                  AND m.object_summary_path IS NOT NULL
+                  AND m.object_summary_path <> ''
+                  AND m.object_summary_embedding IS NULL
+                  AND m.qualified_name {operator} $cursor
+                RETURN m.qualified_name AS qualified_name,
+                       m.category_name AS category,
+                       m.name AS name,
+                       m.config_name AS config_name,
+                       m.object_summary_path AS path
+                ORDER BY m.qualified_name
+                LIMIT $limit
+                """,
+                project_name=project_name,
+                cursor=cursor,
+                limit=fetch_limit,
+            )
+            return [dict(row) for row in rows]
+
+    cursor = str(after_qn or "")
+    first = _fetch(">", cursor, size)
+    if not cursor or len(first) >= size:
+        return first
+    return first + _fetch("<=", cursor, size - len(first))
 
 
 # ---------------------------------------------------------------------------

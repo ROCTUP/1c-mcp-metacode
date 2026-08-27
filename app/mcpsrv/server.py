@@ -14,7 +14,7 @@ from fastmcp import FastMCP
 
 from config import settings
 from .neo4j_init import initialize_neo4j, get_loader
-from . import runtime_state
+from . import index_status, runtime_state
 
 
 # Setup logging (mimics original behavior). Force reconfigure to honor DEBUG env and stream to stdout.
@@ -38,6 +38,39 @@ def _register_tools():
     install_tool_usage_metrics(mcp)
     initialize_tool_visibility(mcp)
     logging.info("Typed MCP tools registered (load_bsl=%s)", settings.load_bsl_signatures)
+
+
+def _mark_index_preflight_failed(
+    pipeline: str, phase: str, note: str,
+) -> None:
+    current = index_status.build_status_payload()["background_tasks"][pipeline]
+    if current["status"] == "skipped":
+        return
+    generation = index_status.begin(
+        pipeline, phase, note, total=1,
+    )
+    index_status.finish(
+        pipeline,
+        generation,
+        "failed",
+        "preflight_failed",
+        done=1,
+        total=1,
+        failed=1,
+    )
+
+
+def _mark_pending_startup_pipelines_failed() -> None:
+    """Terminalize startup pipelines that cannot run after INCREMENTAL failed."""
+    phases = {
+        "EMBEDDING": ("PREFLIGHT", "blocked_by_incremental"),
+        "BSL": ("DISCOVERY", "blocked_by_incremental"),
+        "OBJECT_SUMMARY": ("S0", "blocked_by_incremental"),
+    }
+    tasks = index_status.build_status_payload()["background_tasks"]
+    for pipeline, (phase, note) in phases.items():
+        if tasks[pipeline]["status"] == "pending":
+            _mark_index_preflight_failed(pipeline, phase, note)
 
 
 def _run_startup_incremental() -> tuple:
@@ -73,6 +106,7 @@ def _run_startup_incremental() -> tuple:
     loader = get_loader()
     if not loader:
         logging.warning("Cannot run startup incremental: Neo4j loader not initialized")
+        _mark_index_preflight_failed("INCREMENTAL", "PREFLIGHT", "incremental_preflight")
         return None, status, False
     try:
         from incremental.scheduler import run_incremental_once
@@ -107,6 +141,7 @@ def _run_startup_incremental() -> tuple:
         return last_full_scan_at, status, False
     except Exception as e:
         logging.error("Startup incremental loading failed: %s", e, exc_info=True)
+        _mark_index_preflight_failed("INCREMENTAL", "PREFLIGHT", "incremental_preflight")
         return None, status, False
 
 
@@ -301,6 +336,7 @@ def _start_vector_indexing_background(embedding_availability=None) -> Optional[t
     loader = get_loader()
     if not loader:
         logging.warning("Cannot start vector indexing: Neo4j loader not initialized")
+        _mark_index_preflight_failed("EMBEDDING", "PREFLIGHT", "embedding_preflight")
         return None
 
     try:
@@ -338,6 +374,7 @@ def _start_vector_indexing_background(embedding_availability=None) -> Optional[t
 
     except Exception as e:
         logging.error(f"Failed to start vector indexing: {e}", exc_info=True)
+        _mark_index_preflight_failed("EMBEDDING", "PREFLIGHT", "embedding_preflight")
         return None
 
 
@@ -357,6 +394,7 @@ def _start_object_summary_background(embedding_availability=None) -> Optional[th
     loader = get_loader()
     if not loader:
         logging.warning("Cannot start object summary pipeline: Neo4j loader not initialized")
+        _mark_index_preflight_failed("OBJECT_SUMMARY", "S0", "object_s0")
         return None
     try:
         from graphdb.object_summary_pipeline import ObjectSummaryIndexer
@@ -381,6 +419,7 @@ def _start_object_summary_background(embedding_availability=None) -> Optional[th
         return thread
     except Exception as e:
         logging.error("Failed to start object summary pipeline: %s", e, exc_info=True)
+        _mark_index_preflight_failed("OBJECT_SUMMARY", "S0", "object_s0")
         return None
 
 
@@ -491,11 +530,19 @@ def _start_post_bootstrap_pipeline(
     bsl_thread = None
     try:
         from graphdb.bsl_code_indexer import start_bsl_code_indexing_background
+        if settings.enable_bsl_code_search and get_loader() is None:
+            _mark_index_preflight_failed(
+                "BSL", "DISCOVERY", "bsl_discovery",
+            )
         bsl_thread = start_bsl_code_indexing_background(
             get_loader(), embedding_availability=status
         )
     except Exception as e:
         logging.error("Failed to start BSL code search indexer: %s", e, exc_info=True)
+        if settings.enable_bsl_code_search:
+            _mark_index_preflight_failed(
+                "BSL", "DISCOVERY", "bsl_discovery",
+            )
     summary_thread = _start_object_summary_background(embedding_availability=status)
 
     _start_readiness_barrier([vector_thread, bsl_thread, summary_thread])
@@ -518,6 +565,8 @@ def run_server(skip_startup_incremental: bool = False):
     metadata-dependent индексеры и scheduled scheduler стартуют внутри той же
     daemon-нити после завершения цикла.
     """
+    index_status.init_from_settings(settings)
+
     # Initialize Neo4j connection on startup
     if initialize_neo4j():
         logging.info("Neo4j connection initialized successfully")
@@ -580,6 +629,11 @@ def run_server(skip_startup_incremental: bool = False):
         # Full reload / initial load: vector indexes were just reconciled during the
         # load's create_indexes(); skip the ensure so this inline (pre-MCP) path does
         # not block on an embedding probe.
+        if settings.incremental_loading_enabled:
+            generation = index_status.begin(
+                "INCREMENTAL", "FINALIZE", "incremental_finalize", total=0,
+            )
+            index_status.finish("INCREMENTAL", generation, "completed")
         _start_post_bootstrap_pipeline(last_full_scan_at=None, ensure_vector_indexes=False)
     else:
         runtime_state.register_startup_task("startup_incremental")
@@ -599,6 +653,7 @@ def run_server(skip_startup_incremental: bool = False):
                         "startup incremental validation failed (fail-closed): "
                         "run FULL_METADATA_RELOAD=true"
                     )
+                    _mark_pending_startup_pipelines_failed()
                     return
                 _start_post_bootstrap_pipeline(
                     last_full_scan_at=last_full_scan_at,
@@ -610,6 +665,7 @@ def run_server(skip_startup_incremental: bool = False):
                     "scheduled scheduler не стартует: %s", exc, exc_info=True,
                 )
                 runtime_state.mark_startup_failed(f"startup pipeline failed: {exc}")
+                _mark_pending_startup_pipelines_failed()
 
         threading.Thread(
             target=_startup_incremental_pipeline,
@@ -635,25 +691,17 @@ def run_server(skip_startup_incremental: bool = False):
 
 
 def _start_mcp_server(transport: str, uses_sse: bool) -> None:
-    if not settings.web_console_enabled:
-        mcp.run(
-            transport=transport,
-            host=settings.mcp_host,
-            port=settings.mcp_port,
-            path=settings.mcp_path,
-        )
-        return
-
-    if not settings.web_console_admin_token:
+    if settings.web_console_enabled and not settings.web_console_admin_token:
         logging.warning("WEB_CONSOLE_ADMIN_TOKEN is empty — admin console routes will return 403")
-    logging.info(
-        "Web console enabled at %s:%s%s",
-        settings.mcp_host, settings.mcp_port, settings.web_console_path,
-    )
+    if settings.web_console_enabled:
+        logging.info(
+            "Web console enabled at %s:%s%s",
+            settings.mcp_host, settings.mcp_port, settings.web_console_path,
+        )
 
     # Strategy 1: custom_route decorator (FastMCP >= 2.3)
     if hasattr(mcp, "custom_route"):
-        _attach_console_via_custom_route(transport)
+        _attach_routes_via_custom_route(transport)
         mcp.run(
             transport=transport,
             host=settings.mcp_host,
@@ -666,23 +714,47 @@ def _start_mcp_server(transport: str, uses_sse: bool) -> None:
     _run_with_asgi_composition(transport, uses_sse)
 
 
+async def _status_endpoint(_request):
+    from starlette.responses import JSONResponse
+
+    return JSONResponse(index_status.build_status_payload())
+
+
+def _attach_routes_via_custom_route(transport: str) -> None:
+    mcp.custom_route("/status", methods=["GET"])(_status_endpoint)
+    logging.info("Index status route attached via FastMCP custom_route")
+    if settings.web_console_enabled:
+        from console.routes import build_console_routes
+
+        for route in build_console_routes(transport):
+            mcp.custom_route(route.path, methods=list(route.methods))(route.endpoint)
+        logging.info("Console routes attached via FastMCP custom_route")
+
+
 def _attach_console_via_custom_route(transport: str) -> None:
-    from console.routes import build_console_routes
-    for route in build_console_routes(transport):
-        mcp.custom_route(route.path, methods=list(route.methods))(route.endpoint)
-    logging.info("Console routes attached via FastMCP custom_route")
+    """Backward-compatible private alias for older route tests/callers."""
+    _attach_routes_via_custom_route(transport)
 
 
 def _run_with_asgi_composition(transport: str, uses_sse: bool) -> None:
     import uvicorn
     from starlette.applications import Starlette
-    from starlette.routing import Mount
-    from console.routes import build_console_routes
+    from starlette.routing import Mount, Route
 
     mcp_asgi = _extract_mcp_asgi(uses_sse)
-    console_routes = build_console_routes(transport)
-    app = Starlette(routes=console_routes + [Mount("/", app=mcp_asgi)])
-    logging.info("Console routes attached via ASGI composition")
+    routes = [Route("/status", endpoint=_status_endpoint, methods=["GET"])]
+    if settings.web_console_enabled:
+        from console.routes import build_console_routes
+
+        routes.extend(build_console_routes(transport))
+    # Mount must stay last: it otherwise consumes /status before the public
+    # route gets a chance to handle it.
+    routes.append(Mount("/", app=mcp_asgi))
+    app = Starlette(routes=routes)
+    logging.info(
+        "HTTP routes attached via ASGI composition (console=%s)",
+        settings.web_console_enabled,
+    )
     uvicorn.run(app, host=settings.mcp_host, port=settings.mcp_port)
 
 

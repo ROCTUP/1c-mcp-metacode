@@ -112,6 +112,8 @@ class PhaseBOutcome(enum.Enum):
               returned after the caller has already set `building`
               (preflight prevents that); if it ever is, callers treat
               it as a programming error.
+    FAILED — safe startup wrapper caught a failure after the coordinator
+             already set `vector_status='failed'`.
     Failures (embedding service unavailable, invalid prompt mode,
     worker exception) are signalled via raised exceptions, with the
     coordinator having already set `vector_status='failed'`.
@@ -119,6 +121,7 @@ class PhaseBOutcome(enum.Enum):
 
     SUCCESS = "success"
     SKIPPED = "skipped"
+    FAILED = "failed"
     # Scoped Phase B only: embedding endpoint unavailable (startup gate, service
     # None, or a known-unavailable error after retries). Distinct from SKIPPED
     # (a precondition no-op) so the outage path is not confused with "no work".
@@ -338,6 +341,8 @@ from .bsl_code_phase_b_metrics import (  # noqa: E402
     _format_usage_tokens,
 )
 
+from mcpsrv import index_status
+
 BSL_PHASE_A_PROGRESS_ROUTINES = 1000
 BSL_PHASE_B_TRANSFER_PROGRESS_UNITS = 10000
 
@@ -471,9 +476,11 @@ def _invert_snapshot_subset(
 class _PhaseBProgress:
     def __init__(
         self, total_units: int, round_label: Optional[str] = None,
+        status_callback: Optional[Any] = None,
     ) -> None:
         self.stats = _PhaseBStats()
         self._round_label = round_label
+        self._status_callback = status_callback
         self._lock = asyncio.Lock()
         self._progress = _ProgressLogger(
             "BSL Phase B",
@@ -498,6 +505,11 @@ class _PhaseBProgress:
             return self.stats.copy()
 
     def _log_locked(self, *, final: bool = False) -> None:
+        if self._status_callback is not None:
+            try:
+                self._status_callback(self.stats)
+            except Exception:
+                logger.debug("BSL status callback failed", exc_info=True)
         # `round` is passed first so it renders right after the percentage;
         # None round_label is dropped by _ProgressLogger.maybe_log. Tokens/cost
         # are pre-formatted strings ('unknown' when usage is missing) because
@@ -754,6 +766,12 @@ class BslCodeSearchIndexer:
         # policy, "scheduled" (default) keeps the sequential model.
         self._run_mode: str = "scheduled"
         self._active_lease: Optional[Any] = None
+        self._status_generation: Optional[int] = None
+        self._status_failed: bool = False
+        self._status_failed_items: int = 0
+        self._status_error_code: str = ""
+        self._phase_a_resume_done: int = 0
+        self._phase_b_total: Optional[int] = None
 
     # ------------------------------------------------------------------ public
 
@@ -773,6 +791,82 @@ class BslCodeSearchIndexer:
     def start_indexing(
         self, lease: Optional[Any] = None, run_mode: str = "scheduled",
     ) -> None:
+        """Run one observable BSL pass without exposing internal error details."""
+        if not settings.enable_bsl_code_search:
+            logger.info("BSL code search disabled, skipping indexer")
+            return
+
+        generation = index_status.begin(
+            "BSL", "DISCOVERY", "bsl_discovery", total=None,
+        )
+        self._status_generation = generation
+        self._status_failed = False
+        self._status_failed_items = 0
+        self._status_error_code = ""
+        self._phase_a_resume_done = 0
+        self._phase_b_total = None
+        try:
+            self._start_indexing_impl(lease=lease, run_mode=run_mode)
+        except Exception as exc:
+            self._status_failed = True
+            self._status_failed_items = max(self._status_failed_items, 1)
+            self._status_error_code = (
+                "provider_unavailable"
+                if is_embedding_unavailable_error(exc)
+                else "unexpected_error"
+            )
+            current = index_status.build_status_payload()["background_tasks"]["BSL"]
+            index_status.finish(
+                "BSL",
+                generation,
+                "failed",
+                self._status_error_code,
+                note=(
+                    "bsl_rlm_available"
+                    if current["phase"] == "B"
+                    else None
+                ),
+                failed=self._status_failed_items,
+            )
+            raise
+        else:
+            if self._status_failed:
+                index_status.update(
+                    "BSL",
+                    generation,
+                    failed=self._status_failed_items,
+                )
+                current = index_status.build_status_payload()["background_tasks"]["BSL"]
+                index_status.finish(
+                    "BSL",
+                    generation,
+                    "failed",
+                    self._status_error_code or "partial_failure",
+                    note=(
+                        "bsl_rlm_available"
+                        if current["phase"] == "B"
+                        else None
+                    ),
+                    failed=self._status_failed_items,
+                )
+            else:
+                current = index_status.build_status_payload()["background_tasks"]["BSL"]
+                if not current["total_known"]:
+                    index_status.update(
+                        "BSL",
+                        generation,
+                        phase="FINALIZE",
+                        note="bsl_finalize",
+                        done=1,
+                        total=1,
+                    )
+                index_status.finish("BSL", generation, "completed")
+        finally:
+            self._status_generation = None
+
+    def _start_indexing_impl(
+        self, lease: Optional[Any] = None, run_mode: str = "scheduled",
+    ) -> None:
         """Full rebuild / resume orchestrator.
 
         `run_mode`: "scheduled" (default; also used by `BslCodeSearchSync`
@@ -788,9 +882,6 @@ class BslCodeSearchIndexer:
         race с background workers. `lease=None` (startup helper) → heartbeat
         — no-op.
         """
-        if not settings.enable_bsl_code_search:
-            logger.info("BSL code search disabled, skipping indexer")
-            return
 
         scope = self.scope
         logger.info(
@@ -818,14 +909,27 @@ class BslCodeSearchIndexer:
         lightweight = self._fetch_routines_lightweight()
         if not lightweight:
             logger.info("BSL code search: no routines found for project_name=%s", scope)
+            if self._status_generation is not None:
+                index_status.update(
+                    "BSL", self._status_generation,
+                    phase="A", note="bsl_phase_a", done=0, total=0,
+                )
             return
 
         self._heartbeat_lease()
+        if self._status_generation is not None:
+            index_status.update(
+                "BSL", self._status_generation,
+                phase="DISCOVERY", note="bsl_discovery",
+                done=len(lightweight), total=len(lightweight),
+            )
 
         try:
             validate_strategy(settings.bsl_code_split_strategy)
         except ValueError as e:
             logger.error("BSL code search: invalid split strategy, indexing aborted — %s", e)
+            self._status_failed = True
+            self._status_failed_items = max(self._status_failed_items, 1)
             return
 
         current_fingerprint = self._compute_config_fingerprint()
@@ -943,6 +1047,8 @@ class BslCodeSearchIndexer:
                     # fp=None leaves the old stored fingerprint in place so the
                     # next start_indexing still sees stored fp != current fp.
                     self.sqlite.set_vector_status(scope, "failed")
+                    self._status_failed = True
+                    self._status_failed_items = max(self._status_failed_items, 1)
                     return
                 self.sqlite.set_vector_status(
                     scope, "building", vector_epoch=current_epoch,
@@ -968,6 +1074,8 @@ class BslCodeSearchIndexer:
                     "BSL code search: coverage_change handler aborted: %s",
                     e, exc_info=True,
                 )
+                self._status_failed = True
+                self._status_failed_items = max(self._status_failed_items, 1)
             return
 
         logger.info(
@@ -1124,6 +1232,16 @@ class BslCodeSearchIndexer:
             "BSL Phase A: pending_epoch=%d mode=%s (routines=%d)",
             pending_epoch, resume_mode, total_routines,
         )
+        resume_done = len(
+            self.sqlite.get_phase_a_done_routine_ids(scope, pending_epoch)
+        )
+        self._phase_a_resume_done = min(total_routines, resume_done)
+        if self._status_generation is not None:
+            index_status.update(
+                "BSL", self._status_generation,
+                phase="A", note="bsl_phase_a",
+                done=self._phase_a_resume_done, total=total_routines,
+            )
 
         if resume_mode == "fresh":
             try:
@@ -2704,36 +2822,44 @@ class BslCodeSearchIndexer:
 
     def _safe_run_phase_b_and_finalize(
         self, scope: str, current_epoch: int,
-    ) -> None:
+    ) -> PhaseBOutcome:
         """Wrap `_run_phase_b_and_finalize` so a Phase B / sync failure
         does not propagate out of `start_indexing` (which is a startup
         hook). Phase B has already moved `vector_status='failed'`, so
         search will simply fall back to RLM until the next start.
         """
+        if self._status_generation is not None and self._bsl_vector_enabled():
+            index_status.update(
+                "BSL", self._status_generation,
+                phase="B", note="bsl_phase_b",
+                done=0, total=None, failed=self._status_failed_items,
+            )
         try:
-            try:
-                self._run_phase_b_and_finalize(scope, current_epoch)
-            except EmbeddingUnavailableError as e:
-                # Expected embedding outage: vector_status is already 'failed'
-                # and search falls back to RLM. One line, no traceback.
+            return self._run_phase_b_and_finalize(scope, current_epoch)
+        except EmbeddingUnavailableError as e:
+            logger.warning(
+                "BSL code search: Phase B skipped (embedding unavailable): %s", e,
+            )
+            self._status_failed = True
+            self._status_failed_items = max(self._status_failed_items, 1)
+            self._status_error_code = "provider_unavailable"
+            return PhaseBOutcome.FAILED
+        except Exception as e:
+            if is_embedding_unavailable_error(e):
                 logger.warning(
                     "BSL code search: Phase B skipped (embedding unavailable): %s", e,
                 )
-            except Exception as e:
-                if is_embedding_unavailable_error(e):
-                    logger.warning(
-                        "BSL code search: Phase B skipped (embedding unavailable): %s", e,
-                    )
-                    return
+                self._status_error_code = "provider_unavailable"
+            else:
                 logger.error(
                     "BSL code search: Phase B finalize aborted: %s",
                     e, exc_info=True,
                 )
+                self._status_error_code = "unexpected_error"
+            self._status_failed = True
+            self._status_failed_items = max(self._status_failed_items, 1)
+            return PhaseBOutcome.FAILED
         finally:
-            # Embedding stage is over (success, outage, or error); return
-            # allocator-retained memory to the OS. Debounce in the helper keeps
-            # this from duplicating the Phase A trim when Phase B is skipped and
-            # this boundary lands seconds later. Best-effort: never raises.
             trim_process_memory(
                 "BSL Phase B finalize completed",
                 enabled=settings.memory_trim_enabled,
@@ -2741,7 +2867,7 @@ class BslCodeSearchIndexer:
 
     def _run_phase_b_and_finalize(
         self, scope: str, current_epoch: int,
-    ) -> None:
+    ) -> PhaseBOutcome:
         """`start_indexing` finisher: drive Phase B under the new
         contract and commit `ready+policy` atomically only after a
         successful visibility sync.
@@ -2777,7 +2903,17 @@ class BslCodeSearchIndexer:
             )
             # Vector subsystem is disabled: snapshot is no longer relevant.
             self.sqlite.clear_phase_b_transfer_snapshot(scope)
-            return
+            if self._bsl_vector_enabled():
+                self._status_failed = True
+                self._status_failed_items = max(self._status_failed_items, 1)
+                if self._status_generation is not None:
+                    index_status.update(
+                        "BSL", self._status_generation,
+                        phase="B", note="bsl_rlm_available",
+                        done=1, total=1, failed=self._status_failed_items,
+                    )
+                return PhaseBOutcome.FAILED
+            return PhaseBOutcome.SKIPPED
         # Ensure vec_bsl_code_unit is created AND ONLINE before flipping to
         # ready (R1-plan-F1): a startup with a down embedding endpoint skips the
         # vector index in create_indexes; this shared finalize is reached by
@@ -2814,6 +2950,7 @@ class BslCodeSearchIndexer:
         # Phase B reached 'ready' under the new epoch — the durable transfer
         # snapshot has done its job and would only become stale.
         self.sqlite.clear_phase_b_transfer_snapshot(scope)
+        return PhaseBOutcome.SUCCESS
 
     def _sync_code_embedding_visibility(
         self, scope: str, current_epoch: int,
@@ -4454,6 +4591,22 @@ def start_bsl_code_indexing_background(loader, *, embedding_availability=None):
                 )
             else:
                 logger.error("BSL code search indexer thread failed: %s", e, exc_info=True)
+            current = index_status.build_status_payload()["background_tasks"]["BSL"]
+            if current["status"] not in {"failed", "skipped"}:
+                generation = index_status.begin(
+                    "BSL", "DISCOVERY", "bsl_discovery", total=1,
+                )
+                index_status.finish(
+                    "BSL",
+                    generation,
+                    "failed",
+                    (
+                        "provider_unavailable"
+                        if is_embedding_unavailable_error(e)
+                        else "unexpected_error"
+                    ),
+                    done=1, total=1, failed=1,
+                )
 
     t = threading.Thread(target=_run, name="bsl_code_indexing", daemon=True)
     t.start()

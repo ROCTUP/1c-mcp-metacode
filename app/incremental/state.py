@@ -9,6 +9,8 @@ Schema:
 - command_property_keys:  property_keys для object-level :Command (survived-cleanup).
 - source_manifest:        file-level baseline (size/mtime/content_hash) для txt и xml.
 - scheduler_lock:         cooperative lock между конкурентными запусками.
+- object_summary_retry_state: persistent QN+target_hash retry/backoff.
+- object_summary_control_state: hash-baseline marker и global LLM pause.
 
 Все DELETE/UPDATE scoped по project_name + source_type.
 QN-prefix DELETE использует LIKE ? ESCAPE '\' для устойчивости к спецсимволам.
@@ -73,6 +75,32 @@ CREATE TABLE IF NOT EXISTS metadata_object_hashes (
     object_snapshot_json TEXT,
     last_seen_at      INTEGER NOT NULL,
     PRIMARY KEY (project_name, source_type, object_qn)
+);
+
+CREATE INDEX IF NOT EXISTS idx_metadata_object_hashes_project_qn
+    ON metadata_object_hashes(project_name, object_qn);
+
+CREATE TABLE IF NOT EXISTS object_summary_retry_state (
+    project_name     TEXT NOT NULL,
+    source_type      TEXT NOT NULL,
+    object_qn        TEXT NOT NULL,
+    target_hash      TEXT NOT NULL,
+    action           TEXT NOT NULL,
+    failure_count    INTEGER NOT NULL DEFAULT 0,
+    next_retry_at    INTEGER,
+    status           TEXT NOT NULL DEFAULT 'pending',
+    last_error_class TEXT,
+    last_error       TEXT,
+    updated_at       INTEGER NOT NULL,
+    PRIMARY KEY (project_name, source_type, object_qn, target_hash)
+);
+
+CREATE TABLE IF NOT EXISTS object_summary_control_state (
+    project_name TEXT NOT NULL,
+    state_key    TEXT NOT NULL,
+    value_json   TEXT NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (project_name, state_key)
 );
 
 CREATE TABLE IF NOT EXISTS configuration_state (
@@ -449,6 +477,39 @@ class IncrementalLoadingState:
             except (TypeError, ValueError):
                 snapshot = None
         return row[0], set(json.loads(row[1])), snapshot
+
+    def get_object_hash_by_qn(
+        self, object_qn: str, preferred_source_type: Optional[str] = None,
+    ) -> Optional[Tuple[str, str]]:
+        """Return ``(source_type, object_hash)`` for a QN.
+
+        QNs are project-wide identities in Neo4j, while the incremental table
+        also keys by source scope.  Prefer the report scope when supplied, then
+        fall back to a unique project/QN row (needed by startup/manual jobs).
+        Ambiguous fallback rows are rejected instead of guessing.
+        """
+        conn = self._connect()
+        if preferred_source_type:
+            row = conn.execute(
+                "SELECT source_type, object_hash FROM metadata_object_hashes "
+                "WHERE project_name=? AND source_type=? AND object_qn=?",
+                (self.project_name, preferred_source_type, object_qn),
+            ).fetchone()
+            if row:
+                return str(row[0]), str(row[1])
+        rows = conn.execute(
+            "SELECT source_type, object_hash FROM metadata_object_hashes "
+            "WHERE project_name=? AND object_qn=? ORDER BY source_type",
+            (self.project_name, object_qn),
+        ).fetchall()
+        if len(rows) != 1:
+            if len(rows) > 1:
+                logger.warning(
+                    "Ambiguous object hash scope: project=%s qn=%s scopes=%s",
+                    self.project_name, object_qn, [row[0] for row in rows],
+                )
+            return None
+        return str(rows[0][0]), str(rows[0][1])
 
     def get_all_object_qns(self, source_type: str) -> Set[str]:
         conn = self._connect()
@@ -1065,6 +1126,260 @@ class IncrementalLoadingState:
         ).fetchone()
         return row[0] if row else None
 
+    def _get_object_summary_control(self, state_key: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        row = conn.execute(
+            "SELECT value_json, updated_at FROM object_summary_control_state "
+            "WHERE project_name=? AND state_key=?",
+            (self.project_name, state_key),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            value = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(value, dict):
+            return None
+        value["updated_at"] = int(row[1])
+        return value
+
+    def _set_object_summary_control(
+        self, state_key: str, value: Dict[str, Any], *, now: Optional[int] = None,
+    ) -> None:
+        timestamp = int(time.time()) if now is None else int(now)
+        conn = self._connect()
+        conn.execute(
+            """
+            INSERT INTO object_summary_control_state
+                (project_name, state_key, value_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(project_name, state_key) DO UPDATE SET
+                value_json=excluded.value_json,
+                updated_at=excluded.updated_at
+            """,
+            (
+                self.project_name,
+                state_key,
+                json.dumps(value, sort_keys=True, ensure_ascii=False),
+                timestamp,
+            ),
+        )
+
+    def is_object_summary_hash_baseline_complete(self, version: int = 1) -> bool:
+        state = self._get_object_summary_control("hash_baseline")
+        return bool(state and int(state.get("version") or 0) >= int(version))
+
+    def mark_object_summary_hash_baseline_complete(
+        self, *, version: int = 1, stats: Optional[Dict[str, Any]] = None,
+        now: Optional[int] = None,
+    ) -> None:
+        self._set_object_summary_control(
+            "hash_baseline",
+            {"version": int(version), "stats": dict(stats or {})},
+            now=now,
+        )
+
+    def get_object_summary_channel_pause(self) -> Optional[Dict[str, Any]]:
+        return self._get_object_summary_control("channel_pause")
+
+    def set_object_summary_channel_pause(
+        self, *, reason: str, next_probe_at: int, error: str = "",
+        now: Optional[int] = None,
+    ) -> None:
+        self._set_object_summary_control(
+            "channel_pause",
+            {
+                "reason": str(reason or "provider"),
+                "next_probe_at": int(next_probe_at),
+                "error": str(error or ""),
+            },
+            now=now,
+        )
+
+    def clear_object_summary_channel_pause(self) -> None:
+        conn = self._connect()
+        conn.execute(
+            "DELETE FROM object_summary_control_state "
+            "WHERE project_name=? AND state_key='channel_pause'",
+            (self.project_name,),
+        )
+
+    def get_object_summary_s2_cursor(self) -> str:
+        state = self._get_object_summary_control("s2_cursor")
+        return str((state or {}).get("qualified_name") or "")
+
+    def set_object_summary_s2_cursor(
+        self, qualified_name: str, *, now: Optional[int] = None,
+    ) -> None:
+        self._set_object_summary_control(
+            "s2_cursor",
+            {"qualified_name": str(qualified_name or "")},
+            now=now,
+        )
+
+    def get_object_summary_retry(
+        self, *, source_type: str, object_qn: str, target_hash: str,
+    ) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        row = conn.execute(
+            """
+            SELECT action, failure_count, next_retry_at, status,
+                   last_error_class, last_error, updated_at
+            FROM object_summary_retry_state
+            WHERE project_name=? AND source_type=? AND object_qn=? AND target_hash=?
+            """,
+            (self.project_name, source_type, object_qn, target_hash or ""),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "source_type": source_type,
+            "object_qn": object_qn,
+            "target_hash": target_hash or "",
+            "action": row[0],
+            "failure_count": int(row[1]),
+            "next_retry_at": int(row[2]) if row[2] is not None else None,
+            "status": row[3],
+            "last_error_class": row[4],
+            "last_error": row[5],
+            "updated_at": int(row[6]),
+        }
+
+    def list_due_object_summary_retries(
+        self, *, now: Optional[int] = None, limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        timestamp = int(time.time()) if now is None else int(now)
+        conn = self._connect()
+        rows = conn.execute(
+            """
+            SELECT source_type, object_qn, target_hash, action, failure_count,
+                   next_retry_at, status, last_error_class, last_error, updated_at
+            FROM object_summary_retry_state
+            WHERE project_name=? AND status='pending'
+              AND next_retry_at IS NOT NULL AND next_retry_at<=?
+            ORDER BY next_retry_at, object_qn
+            LIMIT ?
+            """,
+            (self.project_name, timestamp, max(1, int(limit))),
+        ).fetchall()
+        return [
+            {
+                "source_type": row[0],
+                "object_qn": row[1],
+                "target_hash": row[2],
+                "action": row[3],
+                "failure_count": int(row[4]),
+                "next_retry_at": int(row[5]),
+                "status": row[6],
+                "last_error_class": row[7],
+                "last_error": row[8],
+                "updated_at": int(row[9]),
+            }
+            for row in rows
+        ]
+
+    def clear_object_summary_retry(
+        self, *, object_qn: str, target_hash: Optional[str] = None,
+    ) -> None:
+        conn = self._connect()
+        if target_hash is None:
+            conn.execute(
+                "DELETE FROM object_summary_retry_state "
+                "WHERE project_name=? AND object_qn=?",
+                (self.project_name, object_qn),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM object_summary_retry_state "
+                "WHERE project_name=? AND object_qn=? AND target_hash=?",
+                (self.project_name, object_qn, target_hash or ""),
+            )
+
+    def queue_object_summary_retry(
+        self, *, source_type: str, object_qn: str, target_hash: str,
+        action: str, next_retry_at: Optional[int] = None,
+        now: Optional[int] = None,
+    ) -> None:
+        """Persist an unprocessed candidate without counting it as a failure."""
+        timestamp = int(time.time()) if now is None else int(now)
+        due_at = timestamp if next_retry_at is None else int(next_retry_at)
+        conn = self._connect()
+        conn.execute(
+            "DELETE FROM object_summary_retry_state "
+            "WHERE project_name=? AND object_qn=? AND target_hash<>?",
+            (self.project_name, object_qn, target_hash or ""),
+        )
+        conn.execute(
+            """
+            INSERT INTO object_summary_retry_state
+                (project_name, source_type, object_qn, target_hash, action,
+                 failure_count, next_retry_at, status, updated_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?, 'pending', ?)
+            ON CONFLICT(project_name, source_type, object_qn, target_hash) DO UPDATE SET
+                action=excluded.action,
+                next_retry_at=CASE
+                    WHEN object_summary_retry_state.status='blocked'
+                    THEN object_summary_retry_state.next_retry_at
+                    ELSE excluded.next_retry_at
+                END,
+                updated_at=excluded.updated_at
+            """,
+            (
+                self.project_name, source_type, object_qn, target_hash or "",
+                action, due_at, timestamp,
+            ),
+        )
+
+    def record_object_summary_failure(
+        self, *, source_type: str, object_qn: str, target_hash: str,
+        action: str, error_class: str, error: str,
+        max_failures: int = 3, base_delay_seconds: int = 3600,
+        max_delay_seconds: int = 86400, now: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        timestamp = int(time.time()) if now is None else int(now)
+        conn = self._connect()
+        conn.execute(
+            "DELETE FROM object_summary_retry_state "
+            "WHERE project_name=? AND object_qn=? AND target_hash<>?",
+            (self.project_name, object_qn, target_hash or ""),
+        )
+        existing = self.get_object_summary_retry(
+            source_type=source_type, object_qn=object_qn, target_hash=target_hash or "",
+        )
+        failure_count = int((existing or {}).get("failure_count") or 0) + 1
+        blocked = failure_count >= max(1, int(max_failures))
+        delay = min(
+            max(1, int(max_delay_seconds)),
+            max(1, int(base_delay_seconds)) * (2 ** max(0, failure_count - 1)),
+        )
+        next_retry_at: Optional[int] = None if blocked else timestamp + delay
+        status = "blocked" if blocked else "pending"
+        conn.execute(
+            """
+            INSERT INTO object_summary_retry_state
+                (project_name, source_type, object_qn, target_hash, action,
+                 failure_count, next_retry_at, status, last_error_class,
+                 last_error, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(project_name, source_type, object_qn, target_hash) DO UPDATE SET
+                action=excluded.action,
+                failure_count=excluded.failure_count,
+                next_retry_at=excluded.next_retry_at,
+                status=excluded.status,
+                last_error_class=excluded.last_error_class,
+                last_error=excluded.last_error,
+                updated_at=excluded.updated_at
+            """,
+            (
+                self.project_name, source_type, object_qn, target_hash or "", action,
+                failure_count, next_retry_at, status, error_class, error, timestamp,
+            ),
+        )
+        return self.get_object_summary_retry(
+            source_type=source_type, object_qn=object_qn, target_hash=target_hash or "",
+        ) or {}
+
     def delete_scope(self, source_scope: str) -> Dict[str, int]:
         """Снести весь state одного scope (используется при удалении каталога
         расширения и при rename конфигурации внутри `<ext_dir>`).
@@ -1105,6 +1420,10 @@ class IncrementalLoadingState:
                  params)
             _run(conn, "source_manifest",
                  "DELETE FROM source_manifest WHERE project_name=? AND source_type=?",
+                 params)
+            _run(conn, "object_summary_retry_state",
+                 "DELETE FROM object_summary_retry_state "
+                 "WHERE project_name=? AND source_type=?",
                  params)
             # Artifact state расширения снимается по prefix `artifact:ext:*:<ext_dir>:*`.
             # Извлекаем `<ext_dir>` из phase 1 source_scope: txt_ext:<dir> / xml_ext:<dir>.
@@ -1208,6 +1527,8 @@ class IncrementalLoadingState:
         # поэтому незавершённые удаления отдельных scope теряют смысл — их работу
         # выполняет сам reload.
         conn.execute("DELETE FROM extension_scope_cleanup WHERE project_name=?", params)
+        conn.execute("DELETE FROM object_summary_retry_state WHERE project_name=?", params)
+        conn.execute("DELETE FROM object_summary_control_state WHERE project_name=?", params)
         # scheduler_lock не трогаем — он не per-project.
 
     # ------------------------------------------------------------------
