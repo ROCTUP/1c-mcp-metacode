@@ -26,6 +26,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from graphdb.movements import iter_movement_refs
+
 
 INTERNAL_HASH_KEYS = frozenset({
     "meta_uuid",
@@ -344,7 +346,7 @@ def _extract_journal_graphs(obj_properties: Mapping[str, Any]) -> Dict[str, str]
 
 
 def _extract_movements(obj_properties: Mapping[str, Any]) -> Dict[Tuple[str, str], str]:
-    """Согласовано с app/graphdb/rows_builder.py:304-343.
+    """Согласовано с app/graphdb/rows_builder.py (iter_movement_refs).
 
     Key — (reg_category, reg_name) — соответствует target Register QN.
     Value сериализует тот же payload, что rows_builder кладёт в movement row и
@@ -359,33 +361,14 @@ def _extract_movements(obj_properties: Mapping[str, Any]) -> Dict[Tuple[str, str
     if not obj_properties:
         return result
     moves = obj_properties.get("Движения")
-    if isinstance(moves, str) and moves.strip():
-        moves_list: List[str] = [moves.strip()]
-    elif isinstance(moves, list):
-        moves_list = [str(m).strip() for m in moves if str(m).strip()]
-    else:
+    if moves is None:
         return result
-    prefix_to_category = {
-        "РегистрНакопления": "РегистрыНакопления",
-        "РегистрСведений": "РегистрыСведений",
-    }
     # Doc-level props, которые попадают в relationship на ВСЕ движения объекта.
     doc_provedenie = obj_properties.get("Проведение")
     doc_record = obj_properties.get("ЗаписьДвиженийПриПроведении")
     doc_delete = obj_properties.get("УдалениеДвижений")
-    seen: set = set()
-    for mv in moves_list:
-        parts = mv.split(".", 1)
-        if len(parts) != 2:
-            continue
-        prefix, reg_name = parts[0].strip(), parts[1].strip()
-        if prefix not in prefix_to_category:
-            continue
-        reg_category = prefix_to_category[prefix]
+    for prefix, reg_category, reg_name in iter_movement_refs(moves):
         key = (reg_category, reg_name)
-        if key in seen:
-            continue
-        seen.add(key)
         payload = {
             "ВидРегистра": prefix,
             "reg_category": reg_category,

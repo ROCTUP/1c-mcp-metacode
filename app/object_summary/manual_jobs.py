@@ -44,6 +44,8 @@ class ManualJob:
     finished_at: Optional[str] = None
     error: Optional[str] = None
     _started_ts: float = field(default_factory=_now_ts)
+    _coordinator_owner: str = field(default="", repr=False)
+    _status_generation: int = field(default=0, repr=False)
 
     def elapsed_seconds(self) -> int:
         end_ts = self._started_ts if self.status in ("pending", "running") else None
@@ -84,6 +86,9 @@ class ManualJobManager:
             return self._active
 
     def start_job(self, *, qualified_name: str, action: ManualAction) -> ManualJob:
+        from object_summary.coordinator import current_owner, release, try_acquire
+        from mcpsrv import index_status
+
         with self._lock:
             if self._active is not None and self._active.status == "running":
                 raise JobConflict("summary_job_running")
@@ -96,6 +101,12 @@ class ManualJobManager:
                 action=action,
                 status="running",
                 started_at=_now_iso(),
+                _coordinator_owner=f"manual:{job_id}",
+            )
+            if not try_acquire(job._coordinator_owner):
+                raise JobConflict(f"summary_writer_busy:{current_owner()}")
+            job._status_generation = index_status.begin(
+                "OBJECT_SUMMARY", "MANUAL", "object_manual", total=1,
             )
             self._active = job
 
@@ -103,7 +114,17 @@ class ManualJobManager:
             target=self._run, args=(job,),
             name=f"object_summary_manual_{job.job_id}", daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            release(job._coordinator_owner)
+            self._finish(
+                job,
+                ok=False,
+                error="thread_start_failed",
+                error_code="unexpected_error",
+            )
+            raise
         return job
 
     def _run(self, job: ManualJob) -> None:
@@ -113,11 +134,15 @@ class ManualJobManager:
             loop.run_until_complete(self._execute(job))
         except Exception as exc:
             logger.exception("Manual job %s crashed", job.job_id)
-            with self._lock:
-                job.status = "failed"
-                job.finished_at = _now_iso()
-                job.error = str(exc) or exc.__class__.__name__
+            self._finish(
+                job,
+                ok=False,
+                error=str(exc) or exc.__class__.__name__,
+                error_code="unexpected_error",
+            )
         finally:
+            from object_summary.coordinator import release
+            release(job._coordinator_owner)
             try:
                 loop.close()
             except Exception:
@@ -130,12 +155,18 @@ class ManualJobManager:
         from graphdb.object_summary_pipeline import run_single_object_summary_job
 
         if not runtime_state.is_ready():
-            self._finish(job, ok=False, error="startup_not_ready")
+            self._finish(
+                job, ok=False, error="startup_not_ready",
+                error_code="preflight_failed",
+            )
             return
 
         loader = get_loader()
         if loader is None:
-            self._finish(job, ok=False, error="neo4j_unavailable")
+            self._finish(
+                job, ok=False, error="neo4j_unavailable",
+                error_code="preflight_failed",
+            )
             return
 
         try:
@@ -145,18 +176,51 @@ class ManualJobManager:
                 project_name=settings.project_name,
                 qualified_name=job.qualified_name,
                 action=job.action,
+                acquire_coordinator=False,
             )
         except Exception as exc:
             logger.exception("run_single_object_summary_job raised for %s", job.job_id)
-            self._finish(job, ok=False, error=str(exc) or exc.__class__.__name__)
+            self._finish(
+                job,
+                ok=False,
+                error=str(exc) or exc.__class__.__name__,
+                error_code="unexpected_error",
+            )
             return
 
-        if result.ok:
+        if result.ok and result.embedding_ok:
             self._finish(job, ok=True)
+        elif result.ok:
+            self._finish(
+                job,
+                ok=False,
+                error="embedding_failed",
+                error_code="partial_failure",
+            )
         else:
-            self._finish(job, ok=False, error=result.error or "job_failed")
+            error_class = str(getattr(result, "error_class", "") or "")
+            error_code = {
+                "billing": "provider_unavailable",
+                "auth": "provider_unavailable",
+                "provider": "provider_unavailable",
+                "configuration": "configuration_error",
+                "storage": "storage_error",
+            }.get(error_class, "partial_failure")
+            self._finish(
+                job,
+                ok=False,
+                error=result.error or "job_failed",
+                error_code=error_code,
+            )
 
-    def _finish(self, job: ManualJob, *, ok: bool, error: Optional[str] = None) -> None:
+    def _finish(
+        self,
+        job: ManualJob,
+        *,
+        ok: bool,
+        error: Optional[str] = None,
+        error_code: str = "",
+    ) -> None:
         with self._lock:
             job.finished_at = _now_iso()
             job.status = "succeeded" if ok else "failed"
@@ -165,6 +229,16 @@ class ManualJobManager:
             # status can render the terminal state on the very next request.
             # `start_job` only blocks on a job whose status is still
             # "running", so a finished job does not prevent the next one.
+        from mcpsrv import index_status
+        index_status.finish(
+            "OBJECT_SUMMARY",
+            job._status_generation,
+            "completed" if ok else "failed",
+            error_code,
+            done=1,
+            total=1,
+            failed=0 if ok else 1,
+        )
 
 
 _manager: Optional[ManualJobManager] = None

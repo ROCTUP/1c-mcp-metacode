@@ -226,13 +226,19 @@ ROUTINE_SEARCH_SCHEMA_VERSION: int = 1
 ROUTINE_SEARCH_SCHEMA_KEY: str = "routine_search_fields"
 IDX_ROUTINE_NAME_NORM: str = "idx_routine_name_norm"
 
-_ROUTINE_NORM_BACKFILL = """
-CALL {
-  MATCH (r:Routine) WHERE r.name_norm IS NULL
-  SET r.name_norm      = toLower(coalesce(r.name, '')),
-      r.signature_norm = toLower(coalesce(r.signature, ''))
-} IN TRANSACTIONS OF 10000 ROWS
+# One auto-commit transaction per batch. A single
+# `CALL { MATCH (r:Routine) WHERE r.name_norm IS NULL ... } IN TRANSACTIONS`
+# still eagers the inner MATCH on Community and exceeds
+# `dbms.memory.transaction.total.max` (~4g) on ~1.5M Routine nodes.
+_ROUTINE_NORM_BACKFILL_BATCH = """
+MATCH (r:Routine)
+WHERE r.name_norm IS NULL
+WITH r LIMIT $limit
+SET r.name_norm      = toLower(coalesce(r.name, '')),
+    r.signature_norm = toLower(coalesce(r.signature, ''))
+RETURN count(r) AS updated
 """
+ROUTINE_NORM_BACKFILL_BATCH_SIZE: int = 2000
 
 # Substring-search accelerators. Unlike the correctness schema above these are optional:
 # a missing or POPULATING index only means the matching `contains` query runs as a scan,
@@ -313,6 +319,33 @@ def _routine_schema_version(session) -> int:
     return int(record["version"])
 
 
+def backfill_routine_norm_fields(
+    session,
+    *,
+    batch_size: int = ROUTINE_NORM_BACKFILL_BATCH_SIZE,
+) -> int:
+    """Set `name_norm` / `signature_norm` in small auto-commit batches.
+
+    Restartable: each batch only touches `WHERE r.name_norm IS NULL`. Returns the
+    number of updated nodes.
+    """
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    total = 0
+    while True:
+        record = session.run(
+            _ROUTINE_NORM_BACKFILL_BATCH, limit=batch_size,
+        ).single()
+        updated = int(record["updated"]) if record and record["updated"] is not None else 0
+        total += updated
+        if updated == 0:
+            return total
+        if total % (batch_size * 20) < batch_size:
+            logger.info("Routine search schema: backfilled %s rows", total)
+        if updated < batch_size:
+            return total
+
+
 def ensure_routine_search_schema(
     session,
     *,
@@ -340,12 +373,13 @@ def ensure_routine_search_schema(
     try:
         if _routine_schema_version(session) < ROUTINE_SEARCH_SCHEMA_VERSION:
             logger.info("Routine search schema: backfilling name_norm/signature_norm")
-            session.run(_ROUTINE_NORM_BACKFILL)
+            updated = backfill_routine_norm_fields(session)
             session.run(
                 "MERGE (s:GraphSchemaState {key: $key}) SET s.version = $version",
-                key=ROUTINE_SEARCH_SCHEMA_KEY, version=ROUTINE_SEARCH_SCHEMA_VERSION,
+                key=ROUTINE_SEARCH_SCHEMA_KEY,
+                version=ROUTINE_SEARCH_SCHEMA_VERSION,
             )
-            logger.info("Routine search schema: backfill complete")
+            logger.info("Routine search schema: backfill complete (%s rows)", updated)
 
         session.run(
             f"CREATE INDEX {IDX_ROUTINE_NAME_NORM} IF NOT EXISTS "
@@ -488,6 +522,61 @@ def ensure_vector_index(session, index_name: str, dimension: int) -> str:
         index_name, action, dimension,
     )
     return action
+
+
+def vector_index_states(
+    driver, index_names: List[str], *, database: Optional[str] = None,
+) -> Dict[str, str]:
+    """Return Neo4j states for the requested vector indexes."""
+    if not index_names:
+        return {}
+    with driver.session(database=database or settings.neo4j_database) as session:
+        rows = session.run(
+            """
+            SHOW INDEXES YIELD name, type, state
+            WHERE type = 'VECTOR' AND name IN $index_names
+            RETURN name, state
+            """,
+            index_names=list(index_names),
+        )
+        return {
+            str(row["name"]): str(row["state"] or "").upper()
+            for row in rows
+        }
+
+
+def wait_for_vector_indexes_online(
+    driver,
+    index_names: List[str],
+    *,
+    database: Optional[str] = None,
+    timeout_seconds: float = 10.0,
+    poll_seconds: float = 0.25,
+) -> bool:
+    """Wait briefly for all requested indexes to exist and reach ONLINE."""
+    wanted = list(dict.fromkeys(index_names))
+    if not wanted:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    states: Dict[str, str] = {}
+    while True:
+        try:
+            states = vector_index_states(
+                driver, wanted, database=database,
+            )
+        except Exception as exc:
+            logger.warning("Could not verify vector index states: %s", exc)
+            return False
+        if all(states.get(name) == "ONLINE" for name in wanted):
+            return True
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "Vector indexes not ONLINE after %.1fs: %s",
+                timeout_seconds,
+                {name: states.get(name, "MISSING") for name in wanted},
+            )
+            return False
+        time.sleep(max(0.01, float(poll_seconds)))
 
 
 class IndexManagementMixin:
@@ -809,7 +898,7 @@ class IndexManagementMixin:
 
     def create_vector_indexes(
         self, *, use_startup_probe: bool = False, dimension: Optional[int] = None,
-    ) -> None:
+    ) -> Dict[str, str]:
         """Creates vector indexes based on configured embedding model.
 
         use_startup_probe forwards to get_embedding_dimension_from_config so the
@@ -825,7 +914,7 @@ class IndexManagementMixin:
 
         if dimension is None:
             logger.info("Skipping vector index creation - embeddings not configured or disabled")
-            return
+            return {}
 
         with self.driver.session(database=settings.neo4j_database) as session:
             # Build list of indexes to create based on enabled features
@@ -841,11 +930,16 @@ class IndexManagementMixin:
 
             if not index_names:
                 logger.info("No vector indexes to create (all embedding features disabled)")
-                return
+                return {}
 
             logger.info(f"Ensuring vector indexes: {', '.join(index_names)} (dimension={dimension})")
+            outcomes: Dict[str, str] = {}
             for index_name in index_names:
                 try:
-                    ensure_vector_index(session, index_name, dimension)
+                    outcomes[index_name] = ensure_vector_index(
+                        session, index_name, dimension,
+                    )
                 except Neo4jError as e:
                     logger.warning(f"Could not create vector index {index_name}: {e}")
+                    outcomes[index_name] = "failed"
+            return outcomes

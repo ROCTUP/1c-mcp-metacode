@@ -142,9 +142,13 @@ def _seed_internal() -> None:
     for k, v in pairs.items():
         SYN_SINGLE[_norm(k)] = v
 
-    # Multi-target generic "регистры" => both kinds
-    SYN_MULTI[_norm("регистры")] = ["РегистрыСведений", "РегистрыНакопления"]
-    SYN_MULTI[_norm("registers")] = ["РегистрыСведений", "РегистрыНакопления"]
+    # Multi-target generic "регистры" => all four register kinds
+    SYN_MULTI[_norm("регистры")] = [
+        "РегистрыСведений", "РегистрыНакопления", "РегистрыБухгалтерии", "РегистрыРасчета",
+    ]
+    SYN_MULTI[_norm("registers")] = [
+        "РегистрыСведений", "РегистрыНакопления", "РегистрыБухгалтерии", "РегистрыРасчета",
+    ]
 
 def _load_folder_map_isolated() -> Dict[str, str]:
     """
@@ -194,7 +198,10 @@ def _merge_optional_sources() -> None:
         from mcpsrv.tools_metadata_description import norm_map as MD_NORM
         for k, v in (MD_NORM or {}).items():
             if _norm(v) == _norm("Регистры"):
-                SYN_MULTI[_norm(k)] = ["РегистрыСведений", "РегистрыНакопления"]
+                SYN_MULTI[_norm(k)] = [
+                    "РегистрыСведений", "РегистрыНакопления",
+                    "РегистрыБухгалтерии", "РегистрыРасчета",
+                ]
             else:
                 SYN_SINGLE[_norm(k)] = v
     except Exception:
@@ -220,7 +227,8 @@ def canon_category(value: str) -> List[str]:
     """
     Return canonical category name(s) for a user-supplied value.
     - Returns [] if cannot determine.
-    - Returns a list to support generic inputs like 'Регистры' -> ['РегистрыСведений','РегистрыНакопления'].
+    - Returns a list to support generic inputs like 'Регистры' ->
+      all four register categories.
     """
     if not value or not str(value).strip():
         return []
@@ -245,7 +253,7 @@ def canon_category(value: str) -> List[str]:
 def canon_categories(categories: Iterable[str]) -> List[str]:
     """
     Canonicalize a list of category inputs to the exact graph category names.
-    - Expands generic inputs (e.g., 'Регистры' -> both register categories).
+    - Expands generic inputs (e.g., 'Регистры' -> all four register categories).
     - Deduplicates while preserving order.
     """
     seen: Set[str] = set()

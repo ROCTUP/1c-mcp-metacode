@@ -3,7 +3,8 @@ In-memory stats cache for the web console.
 Populated at bootstrap and refreshed by lifecycle hooks (startup indexers
 complete, scheduled incremental cycles that changed the graph) and by an
 admin-only manual refresh. Reads via `get_stats_cache()` stay fast; the heavy
-`loader.get_statistics()` runs only inside `refresh_console_stats_cache()`.
+`loader.get_statistics()` and index inventory COUNTs run only inside
+`refresh_console_stats_cache()`.
 """
 from __future__ import annotations
 
@@ -68,10 +69,18 @@ def refresh_console_stats_cache(
         try:
             started = time.monotonic()
             stats = loader.get_statistics(settings.project_name)
+            index_object_counts = {}
+            try:
+                from indexer.index_inventory import collect_index_object_counts
+
+                index_object_counts = collect_index_object_counts(loader.driver, stats)
+            except Exception as exc:
+                logger.warning("Index inventory counts failed (source=%s): %s", source, exc)
             elapsed_ms = (time.monotonic() - started) * 1000.0
             _cache = {
                 "project_name": settings.project_name,
                 "stats": stats,
+                "index_object_counts": index_object_counts,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "refresh_source": source,
                 "refresh_duration_ms": round(elapsed_ms),

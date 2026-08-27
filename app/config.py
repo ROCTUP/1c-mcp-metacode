@@ -38,9 +38,9 @@ class Settings(BaseSettings):
     embedding_float_fallback_on_no_data: bool = True
     # Optional distinct timeout for model info retrieval (falls back to embedding_timeout_seconds if None)
     embedding_model_info_timeout_seconds: Optional[float] = None
-    # Short bounded timeout for the startup vector-index dimension probe (restart repair path).
-    # Kept small so an unavailable/slow embedding endpoint cannot stall post-bootstrap startup.
-    embedding_startup_probe_timeout_seconds: float = 10.0
+    # Short bounded timeout for startup and scheduled recovery availability probes.
+    # Recovery probes run only while an embedding pipeline is failed/degraded.
+    embedding_startup_probe_timeout_seconds: float = 30.0
     # Project fingerprint cosine similarity threshold to avoid unnecessary reindexing
     embedding_fingerprint_cosine_threshold: float = 0.999
 
@@ -562,6 +562,16 @@ class Settings(BaseSettings):
     object_summary_generation_attempts: int = 3
     object_summary_reconcile_batch_size: int = 500
     object_summary_regenerate_on_profile_version_change: bool = False
+    # Refresh existing summaries after incremental changes to their own
+    # metadata object hash. Create for missing paths is independent of this flag.
+    object_summary_regenerate_on_object_change: bool = False
+    # Scheduled recoil is deliberately bounded so LLM work cannot starve the
+    # next metadata cycle.
+    object_summary_scheduled_max_objects_per_pass: int = 20
+    object_summary_retry_max_failures: int = 3
+    object_summary_retry_base_delay_seconds: int = 3600
+    object_summary_retry_max_delay_seconds: int = 86400
+    object_summary_global_pause_seconds: int = 3600
 
     # Embedding workers for summary (use existing EMBEDDING_* for the embedding call itself)
     object_summary_embedding_workers: int = 4

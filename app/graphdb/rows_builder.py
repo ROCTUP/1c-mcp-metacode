@@ -15,6 +15,7 @@ import logging
 from config import settings
 from parsers.metadata_parser import Configuration
 from graphdb.console_search import build_console_search
+from graphdb.movements import iter_movement_refs
 
 logger = logging.getLogger(__name__)
 
@@ -304,44 +305,20 @@ class RowsBuilderMixin:
 
                 # Document movements to registers (DO_MOVEMENTS_IN)
                 if cat.name == "Документы":
-                    moves = obj.properties.get("Движения")
-                    if isinstance(moves, str) and moves.strip():
-                        moves_list = [moves.strip()]
-                    elif isinstance(moves, list):
-                        moves_list = [str(m).strip() for m in moves if str(m).strip()]
-                    else:
-                        moves_list = []
-                    if moves_list:
-                        seen = set()
-                        for mv in moves_list:
-                            parts = mv.split('.', 1)
-                            if len(parts) != 2:
-                                continue
-                            prefix, reg_name = parts[0].strip(), parts[1].strip()
-                            # Only link to Accumulation and Information registers for now
-                            if prefix not in ("РегистрНакопления", "РегистрСведений"):
-                                continue
-                            # Map singular prefix from metadata to actual graph category names (plural)
-                            prefix_to_category = {
-                                "РегистрНакопления": "РегистрыНакопления",
-                                "РегистрСведений": "РегистрыСведений",
-                            }
-                            reg_category = prefix_to_category.get(prefix, prefix)
-                            dedup_key = f"{reg_category}|{reg_name}"
-                            if dedup_key in seen:
-                                continue
-                            seen.add(dedup_key)
-                            movements.append({
-                                'doc_qn': obj_qn,
-                                'config_name': config.name,
-                                        'reg_name': reg_name,
-                                'reg_category': reg_category,
-                                'Проведение': obj.properties.get("Проведение"),
-                                'ЗаписьДвиженийПриПроведении': obj.properties.get("ЗаписьДвиженийПриПроведении"),
-                                'УдалениеДвижений': obj.properties.get("УдалениеДвижений"),
-                                'ВидРегистра': prefix,
-                                'reg_qn': f"{project_name}/{config.name}/{reg_category}/{reg_name}",
-                            })
+                    for prefix, reg_category, reg_name in iter_movement_refs(
+                        obj.properties.get("Движения")
+                    ):
+                        movements.append({
+                            'doc_qn': obj_qn,
+                            'config_name': config.name,
+                            'reg_name': reg_name,
+                            'reg_category': reg_category,
+                            'Проведение': obj.properties.get("Проведение"),
+                            'ЗаписьДвиженийПриПроведении': obj.properties.get("ЗаписьДвиженийПриПроведении"),
+                            'УдалениеДвижений': obj.properties.get("УдалениеДвижений"),
+                            'ВидРегистра': prefix,
+                            'reg_qn': f"{project_name}/{config.name}/{reg_category}/{reg_name}",
+                        })
 
                 # HTTP services: UrlTemplates and Methods
                 if cat.name == "HTTPСервисы":

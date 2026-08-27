@@ -316,6 +316,20 @@ docker compose logs -f <имя-сервиса>
 
 Список и назначение инструментов — в [docs/mcp-tools.md](docs/mcp-tools.md).
 
+## Обязательная проверка изменений
+
+Перед commit/merge установите полный набор runtime-зависимостей из `requirements.txt` и выполните
+единый gate из корня репозитория:
+
+```bash
+python -B -m unittest discover -s tests -p "test_*.py" -v
+python -B -m compileall -q -f app tests
+git diff --check HEAD
+```
+
+Первый запуск обязан завершиться без `FAILED`, `ERROR` и `skipped`. Dependency-light запуск со
+встроенными test stubs допустим только как быстрая локальная проверка и не заменяет полный gate.
+
 ## Документация
 
 | Документ | О чём |

@@ -47,8 +47,10 @@ class MetadataObjectDescriptionIndexer:
 
         self.total_processed = 0
         self.total_failed = 0
-        self.total_to_index = 0  # Will be set in run()
+        self.total_to_index: Optional[int] = None  # Pre-counted by coordinator.
         self.is_running = False
+        self.had_error = False
+        self.progress_callback = None
 
         # Live usage/cost counters for progress logs (not runtime_metrics).
         self.embedding_usage = embedding_metrics.EmbeddingUsageStats()
@@ -60,7 +62,7 @@ class MetadataObjectDescriptionIndexer:
             f"total_workers={total_workers}, batch_size={self.batch_size}"
         )
 
-    def get_total_count(self) -> int:
+    def get_total_count(self, *, raise_on_error: bool = False) -> int:
         """Get total count of metadata objects to index for this worker"""
         query = """
         MATCH (m:MetadataObject)
@@ -85,6 +87,9 @@ class MetadataObjectDescriptionIndexer:
                 return record['total'] if record else 0
         except Exception as e:
             logger.error(f"Worker {self.worker_id}: Failed to get total count: {e}")
+            self.had_error = True
+            if raise_on_error:
+                raise
             return 0
 
     async def run(self) -> None:
@@ -94,8 +99,10 @@ class MetadataObjectDescriptionIndexer:
         self._started_at = time.perf_counter()
 
         try:
-            # Get total count for this worker
-            self.total_to_index = self.get_total_count()
+            # The coordinator pre-counts every partition before launching any
+            # batch. Direct worker use retains a safe fallback.
+            if self.total_to_index is None:
+                self.total_to_index = self.get_total_count()
             logger.info(
                 f"Worker {self.worker_id}: Starting MetadataObject description embedding indexing. "
                 f"Total metadata objects to process: {self.total_to_index}"
@@ -119,6 +126,7 @@ class MetadataObjectDescriptionIndexer:
                 if success:
                     last_node_id = metadata_objects[-1]['node_id']
                     self.total_processed += len(metadata_objects)
+                    self._notify_progress()
 
                     # Calculate progress percentage
                     progress_pct = (self.total_processed / self.total_to_index * 100) if self.total_to_index > 0 else 0
@@ -147,6 +155,7 @@ class MetadataObjectDescriptionIndexer:
                     # On failure, skip this batch to avoid infinite loop
                     last_node_id = metadata_objects[-1]['node_id']
                     self.total_failed += len(metadata_objects)
+                    self._notify_progress()
                     logger.warning(f"Worker {self.worker_id}: Failed to process batch, skipping")
 
                 # Rate limiting delay
@@ -154,9 +163,11 @@ class MetadataObjectDescriptionIndexer:
                     await asyncio.sleep(self.rate_limit_delay)
 
         except Exception as e:
+            self.had_error = True
             logger.error(f"Worker {self.worker_id}: Fatal error during indexing: {e}", exc_info=True)
         finally:
             self.is_running = False
+            self._notify_progress()
             success_rate = (self.total_processed / self.total_to_index * 100) if self.total_to_index > 0 else 0
             cum = self.embedding_usage
             elapsed = embedding_metrics.elapsed_ms(self._started_at) / 1000.0
@@ -169,6 +180,18 @@ class MetadataObjectDescriptionIndexer:
                 f"total_tokens={embedding_metrics.format_usage_tokens(cum.total_tokens)}, "
                 f"cost={embedding_metrics.format_cost(*cum.primary_cost())}, "
                 f"elapsed={elapsed:.1f}s"
+            )
+
+    def _notify_progress(self) -> None:
+        callback = self.progress_callback
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            logger.debug(
+                "Worker %s: progress callback failed", self.worker_id,
+                exc_info=True,
             )
 
     def fetch_batch(self, last_node_id: int) -> List[Dict[str, Any]]:
@@ -222,6 +245,7 @@ class MetadataObjectDescriptionIndexer:
                 return metadata_objects
 
         except Exception as e:
+            self.had_error = True
             logger.error(f"Worker {self.worker_id}: Failed to fetch batch: {e}")
             return []
 

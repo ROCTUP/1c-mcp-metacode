@@ -46,10 +46,14 @@ from object_summary.toon import encode_profile
 
 from graphdb import object_summary_queries as q
 from graphdb.embedding_chunks import split_text_for_embedding, weighted_mean_pool
+from mcpsrv import index_status
 from runtime_context import get_run_id
 import runtime_metrics
 
 logger = logging.getLogger(__name__)
+_SUMMARY_CHANNEL_ERROR_CLASSES = frozenset(
+    {"billing", "auth", "provider", "configuration"}
+)
 
 
 def _now_iso() -> str:
@@ -91,6 +95,8 @@ class ObjectSummaryGenerateResult:
     cost_unit: Optional[str] = None
     cost_source: str = "unknown"
     elapsed_seconds: float = 0.0
+    error_class: Optional[str] = None
+    error: Optional[str] = None
 
 
 @dataclass
@@ -160,6 +166,16 @@ class _PhaseTotals:
         self.cost_by_unit[key] = self.cost_by_unit.get(key, 0.0) + float(amount)
 
 
+@dataclass(frozen=True)
+class _ObjectSummaryPhaseOutcome:
+    total: Optional[int]
+    done: int
+    failed: int
+    deferred: int
+    complete: bool
+    error_code: str = ""
+
+
 @dataclass
 class _BatchDelta:
     """Accumulator for one progress window before runtime_metrics flush."""
@@ -221,6 +237,119 @@ def _chunked(items: List[Dict[str, Any]], size: int):
         yield items[i:i + size]
 
 
+def _attach_object_hashes(objects: List[Dict[str, Any]], project_name: str) -> None:
+    """Best-effort hash enrichment before worker threads build meta.json."""
+    if not objects:
+        return
+    try:
+        from incremental.state import IncrementalLoadingState
+        state = IncrementalLoadingState(
+            Path(settings.incremental_loading_state_path), project_name,
+        )
+    except Exception:
+        logger.exception("Cannot open incremental state for object-summary hashes")
+        return
+    try:
+        for obj in objects:
+            qn = str(obj.get("qualified_name") or "")
+            resolved = state.get_object_hash_by_qn(qn)
+            if resolved is not None:
+                obj["object_hash_source_type"], obj["object_hash"] = resolved
+    except Exception:
+        logger.exception("Cannot enrich object-summary candidates with object hashes")
+    finally:
+        state.close()
+
+
+def _filter_startup_candidates_by_retry(
+    objects: List[Dict[str, Any]], project_name: str,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Apply persisted QN+hash backoff/blocked state to startup create."""
+    if not objects:
+        return [], []
+    from incremental.state import IncrementalLoadingState
+
+    state = IncrementalLoadingState(
+        Path(settings.incremental_loading_state_path), project_name,
+    )
+    eligible: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+    now = int(time.time())
+    try:
+        for obj in objects:
+            qn = str(obj.get("qualified_name") or "")
+            source_type = str(obj.get("object_hash_source_type") or "")
+            target_hash = str(obj.get("object_hash") or "")
+            if not qn or not source_type or not target_hash:
+                skipped.append(qn)
+                logger.warning("Startup S1 skipped without object hash: qn=%s", qn)
+                continue
+            retry = state.get_object_summary_retry(
+                source_type=source_type,
+                object_qn=qn,
+                target_hash=target_hash,
+            )
+            if retry and (
+                retry.get("status") == "blocked"
+                or (
+                    retry.get("next_retry_at") is not None
+                    and int(retry["next_retry_at"]) > now
+                )
+            ):
+                skipped.append(qn)
+                logger.info(
+                    "Startup S1 deferred by persistent retry: qn=%s status=%s "
+                    "next_retry_at=%s",
+                    qn, retry.get("status"), retry.get("next_retry_at"),
+                )
+                continue
+            eligible.append(obj)
+    finally:
+        state.close()
+    return eligible, skipped
+
+
+def _persist_startup_retry_outcomes(
+    project_name: str,
+    successful_qns: set[str],
+    failures: Dict[str, Tuple[Dict[str, Any], ObjectSummaryGenerateResult]],
+) -> None:
+    """Persist only final startup outcomes, not each in-memory retry round."""
+    from incremental.state import IncrementalLoadingState
+
+    state = IncrementalLoadingState(
+        Path(settings.incremental_loading_state_path), project_name,
+    )
+    try:
+        for qn in successful_qns:
+            state.clear_object_summary_retry(object_qn=qn)
+        for qn, (obj, result) in failures.items():
+            error_class = str(result.error_class or "object")
+            if error_class in _SUMMARY_CHANNEL_ERROR_CLASSES:
+                continue
+            source_type = str(obj.get("object_hash_source_type") or "")
+            target_hash = str(obj.get("object_hash") or "")
+            if not source_type or not target_hash:
+                continue
+            state.record_object_summary_failure(
+                source_type=source_type,
+                object_qn=qn,
+                target_hash=target_hash,
+                action="create",
+                error_class=error_class,
+                error=str(result.error or "startup_generation_failed"),
+                max_failures=max(1, int(settings.object_summary_retry_max_failures or 3)),
+                base_delay_seconds=max(
+                    1, int(settings.object_summary_retry_base_delay_seconds or 3600)
+                ),
+                max_delay_seconds=max(
+                    1, int(settings.object_summary_retry_max_delay_seconds or 86400)
+                ),
+            )
+    finally:
+        state.close()
+
+
 # =====================================================================
 # Module-level single-object helpers — split of the legacy
 # _generate_for_object into independent build / write / publish phases
@@ -257,6 +386,7 @@ class BuildAttemptResult:
     cost_source: str
     duration_ms: int
     error: Optional[str] = None
+    error_class: Optional[str] = None
 
 
 @dataclass
@@ -268,15 +398,17 @@ class SingleObjectJobResult:
     published: bool
     embedding_ok: bool
     error: Optional[str] = None
+    error_class: Optional[str] = None
 
 
 def _build_meta_dict(
     *, qualified_name: str, category: str, name: str, config_name: str,
     llm_model: str, llm_elapsed_seconds: float,
     llm_usage_block: Dict[str, Any], validation_warnings: List[str],
-    publish_id: str,
+    publish_id: str, object_hash: Optional[str] = None,
+    profile_size_policy: Optional[str] = None,
 ) -> Dict[str, Any]:
-    return {
+    meta = {
         "object_qualified_name": qualified_name,
         "category": category,
         "name": name,
@@ -284,6 +416,9 @@ def _build_meta_dict(
         "contract_name": SUMMARY_CONTRACT_NAME,
         "summary_schema_version": SUMMARY_SCHEMA_VERSION,
         "profile_schema_version": PROFILE_SCHEMA_VERSION,
+        "profile_size_policy": str(
+            profile_size_policy or settings.object_summary_profile_size_policy
+        ),
         "embedding_document_builder_version": EMBEDDING_DOCUMENT_BUILDER_VERSION,
         "search_text_builder_version": SEARCH_TEXT_BUILDER_VERSION,
         "llm_model": llm_model,
@@ -293,6 +428,9 @@ def _build_meta_dict(
         "generated_at": _now_iso(),
         os_storage.PUBLISH_ID_FIELD: publish_id,
     }
+    if object_hash:
+        meta["object_hash"] = str(object_hash)
+    return meta
 
 
 def build_summary_artifacts(
@@ -313,7 +451,7 @@ def build_summary_artifacts(
 
     started = time.perf_counter()
 
-    def _fail(error: str) -> BuildAttemptResult:
+    def _fail(error: str, error_class: str = "object") -> BuildAttemptResult:
         return BuildAttemptResult(
             ok=False, qualified_name=qn, artifacts=None,
             provider=provider, model=model,
@@ -321,6 +459,7 @@ def build_summary_artifacts(
             cost_amount=None, cost_unit=None, cost_source="unknown",
             duration_ms=int((time.perf_counter() - started) * 1000),
             error=error,
+            error_class=error_class,
         )
 
     evidence = q.collect_evidence(driver, project_name=project_name, qualified_name=qn)
@@ -335,7 +474,10 @@ def build_summary_artifacts(
         llm_result = llm.generate(profile_toon, profile_format="toon")
     except Exception as exc:
         logger.warning("LLM call failed for %s: %s", qn, exc)
-        return _fail(f"llm_error: {exc}")
+        return _fail(
+            f"llm_error: {exc}",
+            str(getattr(exc, "error_class", "") or "provider"),
+        )
 
     publish_id = uuid.uuid4().hex
     summary_payload = dict(llm_result.summary.payload)
@@ -359,6 +501,8 @@ def build_summary_artifacts(
         llm_usage_block=llm_usage_block,
         validation_warnings=list(llm_result.summary.warnings),
         publish_id=publish_id,
+        object_hash=str(obj.get("object_hash") or "") or None,
+        profile_size_policy=str(profile.get("size_policy") or ""),
     )
 
     artifacts = SummaryArtifacts(
@@ -549,15 +693,81 @@ def embed_summary_for_object(
 
 
 class ObjectSummaryIndexer:
-    def __init__(self, driver, *, embedding_availability=None) -> None:
+    def __init__(
+        self, driver, *, embedding_availability=None,
+        status_generation: Optional[int] = None,
+        s2_total_is_complete: bool = True,
+    ) -> None:
         self.driver = driver
         self.project_name = settings.project_name
         self.embedding_service = None  # lazy
         # Optional startup EmbeddingAvailability. available=False skips the
         # shared fingerprint check and S2 (S0/S1 still run).
         self._embedding_availability = embedding_availability
+        self._status_generation = status_generation
+        self._status_failed = 0
+        self._status_deferred = 0
+        self._status_error_code = ""
+        self._status_s0_done = 0
+        self._s2_total_is_complete = bool(s2_total_is_complete)
 
     async def start(self) -> None:
+        """Run startup S0/S1/S2 under the shared object-summary writer guard."""
+        if not settings.object_summary_enabled:
+            logger.info("Object summary disabled; skipping pipeline")
+            return
+        from object_summary.coordinator import release, try_acquire
+
+        owner = f"startup:{id(self)}"
+        if not try_acquire(owner):
+            from object_summary.coordinator import current_owner
+            logger.warning(
+                "Object summary startup skipped: writer busy owner=%s",
+                current_owner(),
+            )
+            return
+        generation = index_status.begin(
+            "OBJECT_SUMMARY", "S0", "object_s0", total=None,
+        )
+        self._status_generation = generation
+        self._status_failed = 0
+        self._status_deferred = 0
+        self._status_error_code = ""
+        self._status_s0_done = 0
+        try:
+            try:
+                await self._start_owned()
+            except Exception:
+                self._status_failed += 1
+                self._status_error_code = "unexpected_error"
+                index_status.finish(
+                    "OBJECT_SUMMARY",
+                    generation,
+                    "failed",
+                    self._status_error_code,
+                    failed=self._status_failed,
+                    deferred=self._status_deferred,
+                )
+                raise
+            else:
+                if self._status_failed or self._status_deferred:
+                    index_status.finish(
+                        "OBJECT_SUMMARY",
+                        generation,
+                        "failed",
+                        self._status_error_code or "partial_failure",
+                        failed=self._status_failed,
+                        deferred=self._status_deferred,
+                    )
+                else:
+                    index_status.finish(
+                        "OBJECT_SUMMARY", generation, "completed",
+                    )
+        finally:
+            self._status_generation = None
+            release(owner)
+
+    async def _start_owned(self) -> None:
         if not settings.object_summary_enabled:
             logger.info("Object summary disabled; skipping pipeline")
             return
@@ -611,19 +821,80 @@ class ObjectSummaryIndexer:
                     embedding_unavailable = True
                 else:
                     logger.exception("Object summary fingerprint check failed")
+                    self._status_failed += 1
+                    self._status_error_code = "preflight_failed"
 
         try:
             await self._phase_s0_reconcile()
         except Exception:
             logger.exception("Object summary S0 reconcile failed")
+            self._status_failed += 1
+            self._status_error_code = "unexpected_error"
 
-        if (settings.object_summary_generation_mode or "auto").lower() == "auto":
+        # Hash catch-up runs after integrity S0 and before create S1. It accepts
+        # missing hashes as a no-LLM baseline and refreshes stale published
+        # summaries when the object-change flag is enabled.
+        try:
+            from object_summary.recoil import run_startup_object_summary_reconcile
+            reconcile_stats = await asyncio.to_thread(
+                run_startup_object_summary_reconcile,
+                self.driver,
+                status_generation=self._status_generation,
+            )
+            if reconcile_stats is not None:
+                self._status_failed += int(reconcile_stats.failed)
+                reconcile_deferred = (
+                    int(reconcile_stats.deferred)
+                    + int(reconcile_stats.hash_missing_skipped)
+                    + int(reconcile_stats.profile_policy_missing_skipped)
+                    + int(reconcile_stats.integrity_skipped)
+                )
+                self._status_deferred += reconcile_deferred
+                if reconcile_stats.channel_paused:
+                    self._status_error_code = "provider_unavailable"
+                elif reconcile_stats.failed or reconcile_deferred:
+                    self._status_error_code = "partial_failure"
+        except Exception:
+            logger.exception("Object summary startup hash reconcile failed")
+            self._status_failed += 1
+            self._status_error_code = "unexpected_error"
+
+        channel_paused = False
+        try:
+            from object_summary.recoil import is_object_summary_channel_paused
+            channel_paused = is_object_summary_channel_paused()
+        except Exception:
+            logger.exception("Object summary channel pause check failed")
+            self._status_failed += 1
+            self._status_error_code = "unexpected_error"
+
+        if (
+            (settings.object_summary_generation_mode or "auto").lower() == "auto"
+            and not channel_paused
+        ):
             try:
                 await self._phase_s1_generate()
             except Exception:
                 logger.exception("Object summary S1 generation failed")
+                self._status_failed += 1
+                self._status_error_code = "unexpected_error"
+        elif channel_paused:
+            logger.warning("Object summary generation channel is paused; skipping startup S1")
+            self._status_deferred += 1
+            self._status_error_code = "provider_unavailable"
         else:
             logger.info("Object summary generation_mode=manual; skipping S1")
+            if self._status_generation is not None:
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    self._status_generation,
+                    phase="S1",
+                    note="object_s1_manual",
+                    done=0,
+                    total=0,
+                    failed=self._status_failed,
+                    deferred=self._status_deferred,
+                )
 
         if embedding_unavailable:
             _os_set_degraded(
@@ -633,12 +904,32 @@ class ObjectSummaryIndexer:
             logger.info(
                 "ObjectSummaryIndexer: S2 skipped this pass (embedding unavailable)"
             )
+            self._status_deferred += 1
+            self._status_error_code = "provider_unavailable"
+            if self._status_generation is not None:
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    self._status_generation,
+                    phase="S2",
+                    note=(
+                        "object_s2_manual"
+                        if (settings.object_summary_generation_mode or "").lower()
+                        == "manual"
+                        else "object_s2"
+                    ),
+                    done=0,
+                    total=None,
+                    failed=self._status_failed,
+                    deferred=self._status_deferred,
+                )
             return
 
         try:
             await self._phase_s2_embed()
         except Exception:
             logger.exception("Object summary S2 embedding failed")
+            self._status_failed += 1
+            self._status_error_code = "unexpected_error"
 
     # ------------------------------------------------------------------
     # S0
@@ -659,9 +950,33 @@ class ObjectSummaryIndexer:
         skipped_missing_object = 0
         skipped_stale = 0
         skipped_publish_id_mismatch = 0
+        if self._status_generation is not None:
+            index_status.update(
+                "OBJECT_SUMMARY",
+                self._status_generation,
+                phase="S0",
+                note="object_s0",
+                done=self._status_s0_done,
+                total=None,
+                failed=self._status_failed,
+                deferred=self._status_deferred,
+            )
 
         for cfg_name, category, obj_name, dir_path in os_storage.iter_summary_dirs_on_disk():
             scanned += 1
+            self._status_s0_done += 1
+            if (
+                self._status_generation is not None
+                and self._status_s0_done % 50 == 0
+            ):
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    self._status_generation,
+                    phase="S0",
+                    note="object_s0",
+                    done=self._status_s0_done,
+                    total=None,
+                )
             summary_p = dir_path / os_storage.SUMMARY_JSON_FILE
             meta_p = dir_path / os_storage.META_FILE
 
@@ -723,6 +1038,15 @@ class ObjectSummaryIndexer:
             scanned, published, skipped_existing, skipped_invalid,
             skipped_missing_object, skipped_stale, skipped_publish_id_mismatch,
         )
+        unresolved = (
+            skipped_invalid
+            + skipped_missing_object
+            + skipped_stale
+            + skipped_publish_id_mismatch
+        )
+        if unresolved:
+            self._status_deferred += unresolved
+            self._status_error_code = "partial_failure"
 
     async def _phase_s0_reconcile(self) -> None:
         await self._phase_s0_bootstrap_from_disk()
@@ -734,6 +1058,19 @@ class ObjectSummaryIndexer:
         for row in q.list_objects_with_summary_path(
             self.driver, project_name=self.project_name, batch_size=batch_size,
         ):
+            self._status_s0_done += 1
+            if (
+                self._status_generation is not None
+                and self._status_s0_done % 50 == 0
+            ):
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    self._status_generation,
+                    phase="S0",
+                    note="object_s0",
+                    done=self._status_s0_done,
+                    total=None,
+                )
             qn = row["qualified_name"]
             path = Path(row["path"])
             # Phase A.1: summary.json missing
@@ -842,6 +1179,17 @@ class ObjectSummaryIndexer:
             "ObjectSummaryIndexer: S0 done; cleared=%d, search_text rebuilt=%d, embedding marked stale=%d",
             cleared, rebuilt_search, marked_embedding_stale,
         )
+        if self._status_generation is not None:
+            index_status.update(
+                "OBJECT_SUMMARY",
+                self._status_generation,
+                phase="S0",
+                note="object_s0",
+                done=self._status_s0_done,
+                total=self._status_s0_done,
+                failed=self._status_failed,
+                deferred=self._status_deferred,
+            )
 
     # ------------------------------------------------------------------
     # S1
@@ -853,11 +1201,37 @@ class ObjectSummaryIndexer:
         llm = get_object_summary_llm()
         if llm is None:
             logger.warning("ObjectSummaryLLM is not available; skipping S1")
+            self._status_failed += 1
+            self._status_error_code = "configuration_error"
+            if self._status_generation is not None:
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    self._status_generation,
+                    phase="S1",
+                    note="object_s1",
+                    done=1,
+                    total=1,
+                    failed=self._status_failed,
+                    deferred=self._status_deferred,
+                )
             return
 
         categories = filter_supported_categories(list(settings.object_summary_categories or []))
         if not categories:
             logger.warning("OBJECT_SUMMARY_CATEGORIES has no supported categories; skipping S1")
+            self._status_failed += 1
+            self._status_error_code = "configuration_error"
+            if self._status_generation is not None:
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    self._status_generation,
+                    phase="S1",
+                    note="object_s1",
+                    done=1,
+                    total=1,
+                    failed=self._status_failed,
+                    deferred=self._status_deferred,
+                )
             return
 
         batch_size = int(settings.object_summary_generation_batch_size or 10)
@@ -876,7 +1250,20 @@ class ObjectSummaryIndexer:
                 extension_names=ext_names, only_own=only_own, categories=categories,
             )
 
-        if total_base + total_ext == 0:
+        objects_total = total_base + total_ext
+        if self._status_generation is not None:
+            index_status.update(
+                "OBJECT_SUMMARY",
+                self._status_generation,
+                phase="S1",
+                note="object_s1",
+                done=0,
+                total=objects_total,
+                failed=self._status_failed,
+                deferred=self._status_deferred,
+            )
+
+        if objects_total == 0:
             logger.info("ObjectSummaryIndexer: S1 has nothing to do")
             return
 
@@ -892,6 +1279,31 @@ class ObjectSummaryIndexer:
         retry_totals = _PhaseTotals()
         failed_qns: List[str] = []  # excluded from subsequent SELECT to avoid an infinite loop
         failed_objects: List[Dict[str, Any]] = []  # in-memory retry pool, base + ext combined
+        channel_failure: Optional[ObjectSummaryGenerateResult] = None
+        successful_qns: set[str] = set()
+        final_failures: Dict[
+            str, Tuple[Dict[str, Any], ObjectSummaryGenerateResult]
+        ] = {}
+        deferred_qns_all: set[str] = set()
+
+        def _publish_s1_progress() -> None:
+            if self._status_generation is None:
+                return
+            terminal_qns = (
+                set(successful_qns)
+                | set(final_failures)
+                | deferred_qns_all
+            )
+            index_status.update(
+                "OBJECT_SUMMARY",
+                self._status_generation,
+                phase="S1",
+                note="object_s1",
+                done=min(objects_total, len(terminal_qns)),
+                total=objects_total,
+                failed=self._status_failed + len(final_failures),
+                deferred=self._status_deferred + len(deferred_qns_all),
+            )
 
         async def _one(obj: Dict[str, Any]) -> ObjectSummaryGenerateResult:
             async with semaphore:
@@ -906,23 +1318,43 @@ class ObjectSummaryIndexer:
         # Base configuration objects (extension context is folded into every base profile
         # via `fetch_extension_context` in evidence collection).
         while True:
-            candidates = q.list_generation_candidates(
+            raw_candidates = q.list_generation_candidates(
                 self.driver,
                 project_name=self.project_name,
                 categories=categories,
                 limit=batch_size,
                 exclude_qns=failed_qns,
             )
-            if not candidates:
+            if not raw_candidates:
                 break
+            raw_count = len(raw_candidates)
+            _attach_object_hashes(raw_candidates, self.project_name)
+            candidates, deferred_qns = _filter_startup_candidates_by_retry(
+                raw_candidates, self.project_name,
+            )
+            deferred_qns_all.update(qn for qn in deferred_qns if qn)
+            failed_qns.extend(qn for qn in deferred_qns if qn)
+            if not candidates:
+                _publish_s1_progress()
+                if raw_count < batch_size:
+                    break
+                continue
 
             results = await asyncio.gather(*[_one(o) for o in candidates])
             batch_delta = _BatchDelta()
             for obj, res in zip(candidates, results):
                 self._record_s1_result(res, base_totals, batch_delta)
-                if not res.ok and res.qualified_name:
+                if res.ok and res.qualified_name:
+                    successful_qns.add(res.qualified_name)
+                    final_failures.pop(res.qualified_name, None)
+                elif not res.ok and res.qualified_name:
+                    final_failures[res.qualified_name] = (obj, res)
                     failed_qns.append(res.qualified_name)
-                    failed_objects.append(obj)
+                    if res.error_class in _SUMMARY_CHANNEL_ERROR_CLASSES:
+                        channel_failure = res
+                    else:
+                        failed_objects.append(obj)
+            _publish_s1_progress()
             batch_delta.flush(event_type="object_summary.llm", provider=llm.provider, model=llm.model)
             cost_amount, cost_unit, cost_source = base_totals.primary_cost()
             logger.info(
@@ -935,16 +1367,18 @@ class ObjectSummaryIndexer:
                 _format_cost(cost_amount, cost_unit, cost_source),
                 _format_elapsed(time.perf_counter() - started_at),
             )
-            if len(candidates) < batch_size:
+            if channel_failure is not None:
+                break
+            if raw_count < batch_size:
                 break
 
         # Extension objects — separate generation when explicitly enabled.
-        if settings.object_summary_generate_for_extensions:
+        if settings.object_summary_generate_for_extensions and channel_failure is None:
             ext_names = list(settings.object_summary_extension_names or []) or ["*"]
             only_own = (settings.object_summary_extension_object_scope or "own").lower() != "all"
             ext_failed_qns: List[str] = []
             while True:
-                ext_candidates = q.list_extension_objects(
+                raw_ext_candidates = q.list_extension_objects(
                     self.driver,
                     project_name=self.project_name,
                     extension_names=ext_names,
@@ -953,16 +1387,36 @@ class ObjectSummaryIndexer:
                     limit=batch_size,
                     exclude_qns=ext_failed_qns,
                 )
-                if not ext_candidates:
+                if not raw_ext_candidates:
                     break
+                raw_ext_count = len(raw_ext_candidates)
+                _attach_object_hashes(raw_ext_candidates, self.project_name)
+                ext_candidates, deferred_qns = _filter_startup_candidates_by_retry(
+                    raw_ext_candidates, self.project_name,
+                )
+                deferred_qns_all.update(qn for qn in deferred_qns if qn)
+                ext_failed_qns.extend(qn for qn in deferred_qns if qn)
+                if not ext_candidates:
+                    _publish_s1_progress()
+                    if raw_ext_count < batch_size:
+                        break
+                    continue
 
                 results = await asyncio.gather(*[_one(o) for o in ext_candidates])
                 batch_delta = _BatchDelta()
                 for obj, res in zip(ext_candidates, results):
                     self._record_s1_result(res, ext_totals, batch_delta)
-                    if not res.ok and res.qualified_name:
+                    if res.ok and res.qualified_name:
+                        successful_qns.add(res.qualified_name)
+                        final_failures.pop(res.qualified_name, None)
+                    elif not res.ok and res.qualified_name:
+                        final_failures[res.qualified_name] = (obj, res)
                         ext_failed_qns.append(res.qualified_name)
-                        failed_objects.append(obj)
+                        if res.error_class in _SUMMARY_CHANNEL_ERROR_CLASSES:
+                            channel_failure = res
+                        else:
+                            failed_objects.append(obj)
+                _publish_s1_progress()
                 batch_delta.flush(event_type="object_summary.llm", provider=llm.provider, model=llm.model)
                 cost_amount, cost_unit, cost_source = ext_totals.primary_cost()
                 logger.info(
@@ -975,13 +1429,15 @@ class ObjectSummaryIndexer:
                     _format_cost(cost_amount, cost_unit, cost_source),
                     _format_elapsed(time.perf_counter() - started_at),
                 )
-                if len(ext_candidates) < batch_size:
+                if channel_failure is not None:
+                    break
+                if raw_ext_count < batch_size:
                     break
 
         # Retry rounds for objects that failed on the first pass.
         # Goes only over the in-memory failed_objects list — no extra Neo4j SELECT.
         attempt = 1
-        while attempt < max_attempts and failed_objects:
+        while attempt < max_attempts and failed_objects and channel_failure is None:
             attempt += 1
             round_input = failed_objects
             failed_objects = []
@@ -1001,9 +1457,18 @@ class ObjectSummaryIndexer:
                     round_processed += 1
                     if res.ok:
                         round_created += 1
+                        if res.qualified_name:
+                            successful_qns.add(res.qualified_name)
+                            final_failures.pop(res.qualified_name, None)
                     else:
                         round_failed += 1
-                        failed_objects.append(obj)
+                        if res.qualified_name:
+                            final_failures[res.qualified_name] = (obj, res)
+                        if res.error_class in _SUMMARY_CHANNEL_ERROR_CLASSES:
+                            channel_failure = res
+                        else:
+                            failed_objects.append(obj)
+                _publish_s1_progress()
                 batch_delta.flush(event_type="object_summary.llm", provider=llm.provider, model=llm.model)
                 cost_amount, cost_unit, cost_source = retry_totals.primary_cost()
                 logger.info(
@@ -1015,6 +1480,8 @@ class ObjectSummaryIndexer:
                     _format_cost(cost_amount, cost_unit, cost_source),
                     _format_elapsed(time.perf_counter() - started_at),
                 )
+                if channel_failure is not None:
+                    break
             logger.info(
                 "ObjectSummaryIndexer: S1 retry done: attempt=%d/%d, retried=%d, recovered=%d, "
                 "remaining_failed=%d, elapsed=%s",
@@ -1022,11 +1489,50 @@ class ObjectSummaryIndexer:
                 _format_elapsed(time.perf_counter() - round_started_at),
             )
 
-        objects_total = total_base + total_ext
+        if channel_failure is not None:
+            try:
+                from object_summary.recoil import pause_object_summary_channel
+                pause_object_summary_channel(
+                    str(channel_failure.error_class or "provider"),
+                    str(channel_failure.error or "summary channel failure"),
+                )
+            except Exception:
+                logger.exception("Cannot persist object-summary channel pause")
+
+        try:
+            _persist_startup_retry_outcomes(
+                self.project_name, successful_qns, final_failures,
+            )
+        except Exception:
+            logger.exception("Cannot persist object-summary startup retry outcomes")
+
         attempts_processed = base_totals.processed + ext_totals.processed + retry_totals.processed
         ok_count = base_totals.created + ext_totals.created + retry_totals.created
         failed_attempts = base_totals.failed + ext_totals.failed + retry_totals.failed
-        remaining_failed = len(failed_objects)
+        remaining_failed = len(final_failures)
+        terminal_seen = (
+            set(successful_qns) | set(final_failures) | deferred_qns_all
+        )
+        unseen_deferred = max(0, objects_total - len(terminal_seen))
+        deferred_total = len(deferred_qns_all) + unseen_deferred
+        failed_total = len(final_failures)
+        self._status_failed += failed_total
+        self._status_deferred += deferred_total
+        if channel_failure is not None:
+            self._status_error_code = "provider_unavailable"
+        elif failed_total or deferred_total:
+            self._status_error_code = "partial_failure"
+        if self._status_generation is not None:
+            index_status.update(
+                "OBJECT_SUMMARY",
+                self._status_generation,
+                phase="S1",
+                note="object_s1",
+                done=objects_total,
+                total=objects_total,
+                failed=self._status_failed,
+                deferred=self._status_deferred,
+            )
         input_tokens = _sum_optional(
             _sum_optional(base_totals.input_tokens, ext_totals.input_tokens),
             retry_totals.input_tokens,
@@ -1108,6 +1614,8 @@ class ObjectSummaryIndexer:
                 cost_unit=build.cost_unit,
                 cost_source=build.cost_source,
                 elapsed_seconds=time.perf_counter() - started,
+                error_class=build.error_class,
+                error=build.error,
             )
 
         try:
@@ -1123,6 +1631,8 @@ class ObjectSummaryIndexer:
                 cost_unit=build.cost_unit,
                 cost_source=build.cost_source,
                 elapsed_seconds=time.perf_counter() - started,
+                error_class="storage",
+                error="write_failed",
             )
 
         try:
@@ -1142,6 +1652,8 @@ class ObjectSummaryIndexer:
                 cost_unit=build.cost_unit,
                 cost_source=build.cost_source,
                 elapsed_seconds=time.perf_counter() - started,
+                error_class="publish",
+                error="publish_failed",
             )
 
         return ObjectSummaryGenerateResult(
@@ -1160,13 +1672,163 @@ class ObjectSummaryIndexer:
     # S2
     # ------------------------------------------------------------------
 
-    async def _phase_s2_embed(self) -> None:
+    async def _phase_s2_embed(self) -> _ObjectSummaryPhaseOutcome:
         candidates = q.list_objects_needing_summary_embedding(
             self.driver, project_name=self.project_name, limit=10_000,
         )
+        # A full 10k page is not evidence that the backlog ends there.
+        return await self._phase_s2_embed_candidates(
+            candidates, total_is_complete=len(candidates) < 10_000,
+        )
+
+    async def _phase_s2_embed_for_qns(
+        self, qualified_names: List[str],
+    ) -> _ObjectSummaryPhaseOutcome:
+        candidates = q.list_objects_needing_summary_embedding_by_qns(
+            self.driver,
+            project_name=self.project_name,
+            qualified_names=qualified_names,
+        )
+        return await self._phase_s2_embed_candidates(
+            candidates, total_is_complete=True,
+        )
+
+    def _s2_vector_index_online(self) -> bool:
+        """Verify the object-summary search index before publishing recovery."""
+        try:
+            from graphdb.indexes import wait_for_vector_indexes_online
+
+            return wait_for_vector_indexes_online(
+                self.driver,
+                ["vec_object_summary_embedding"],
+                database=settings.neo4j_database,
+                timeout_seconds=5.0,
+            )
+        except Exception:
+            logger.exception(
+                "ObjectSummaryIndexer: failed to verify S2 vector index"
+            )
+            return False
+
+    async def _phase_s2_embed_candidates(
+        self, candidates: List[Dict[str, Any]], *,
+        total_is_complete: Optional[bool] = None,
+    ) -> _ObjectSummaryPhaseOutcome:
+        if total_is_complete is None:
+            total_is_complete = self._s2_total_is_complete
+        public_total = len(candidates) if total_is_complete else None
+        status_note = (
+            "object_s2_batch"
+            if not total_is_complete
+            else (
+                "object_s2_manual"
+                if (settings.object_summary_generation_mode or "").lower()
+                == "manual"
+                else "object_s2"
+            )
+        )
+        if self._status_generation is not None:
+            index_status.update(
+                "OBJECT_SUMMARY",
+                self._status_generation,
+                phase="S2",
+                note=status_note,
+                done=0,
+                total=public_total,
+                failed=self._status_failed,
+                deferred=self._status_deferred,
+            )
+        availability = self._embedding_availability
         if not candidates:
             logger.info("ObjectSummaryIndexer: S2 has nothing to do")
-            return
+            if (
+                availability is not None
+                and getattr(availability, "enabled", False)
+                and not getattr(availability, "available", False)
+            ):
+                reason = (
+                    getattr(availability, "reason", "")
+                    or "endpoint unreachable"
+                )
+                _os_set_degraded(f"embedding unavailable: {reason}")
+                self._status_error_code = "provider_unavailable"
+                return _ObjectSummaryPhaseOutcome(
+                    0, 0, 0, 0, False, "provider_unavailable",
+                )
+            if not self._s2_vector_index_online():
+                _os_set_degraded("vector index unavailable")
+                self._status_error_code = "missing_index"
+                return _ObjectSummaryPhaseOutcome(
+                    0, 0, 0, 0, False, "missing_index",
+                )
+            if (
+                availability is not None
+                and getattr(availability, "available", False)
+            ):
+                # Provider and index postconditions are both verified.
+                _os_clear_degraded()
+            return _ObjectSummaryPhaseOutcome(0, 0, 0, 0, True)
+
+        if (
+            availability is not None
+            and getattr(availability, "enabled", False)
+            and not getattr(availability, "available", False)
+        ):
+            reason = (
+                getattr(availability, "reason", "") or "endpoint unreachable"
+            )
+            logger.warning(
+                "ObjectSummaryIndexer: S2 deferred — embedding unavailable "
+                "from scheduled recovery probe (%s)",
+                reason,
+            )
+            _os_set_degraded(f"embedding unavailable: {reason}")
+            deferred = len(candidates) + (0 if total_is_complete else 1)
+            self._status_deferred += deferred
+            self._status_error_code = "provider_unavailable"
+            if self._status_generation is not None:
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    self._status_generation,
+                    phase="S2",
+                    note=status_note,
+                    done=0,
+                    total=public_total,
+                    failed=self._status_failed,
+                    deferred=self._status_deferred,
+                )
+            return _ObjectSummaryPhaseOutcome(
+                public_total,
+                0,
+                0,
+                deferred,
+                False,
+                "provider_unavailable",
+            )
+
+        if not self._s2_vector_index_online():
+            logger.warning(
+                "ObjectSummaryIndexer: S2 deferred — "
+                "vec_object_summary_embedding is not ONLINE"
+            )
+            _os_set_degraded("vector index unavailable")
+            deferred = len(candidates) + (0 if total_is_complete else 1)
+            self._status_deferred += deferred
+            self._status_error_code = "missing_index"
+            if self._status_generation is not None:
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    self._status_generation,
+                    phase="S2",
+                    note=status_note,
+                    done=0,
+                    total=public_total,
+                    failed=self._status_failed,
+                    deferred=self._status_deferred,
+                )
+            return _ObjectSummaryPhaseOutcome(
+                public_total, 0, 0, deferred, False, "missing_index",
+            )
 
         # Lazy-init the shared EmbeddingService
         from graphdb.embedding_service import get_embedding_service
@@ -1175,7 +1837,23 @@ class ObjectSummaryIndexer:
         self.embedding_service = get_embedding_service()
         if self.embedding_service is None:
             logger.warning("EmbeddingService unavailable; S2 skipped (%d candidates)", len(candidates))
-            return
+            deferred = len(candidates) + (0 if total_is_complete else 1)
+            self._status_deferred += deferred
+            self._status_error_code = "provider_unavailable"
+            if self._status_generation is not None:
+                index_status.update(
+                    "OBJECT_SUMMARY",
+                    self._status_generation,
+                    phase="S2",
+                    note=status_note,
+                    done=0,
+                    total=public_total,
+                    failed=self._status_failed,
+                    deferred=self._status_deferred,
+                )
+            return _ObjectSummaryPhaseOutcome(
+                public_total, 0, 0, deferred, False, "provider_unavailable",
+            )
 
         format_spec = build_embedding_format_spec(
             profile=self.embedding_service.text_format_profile,
@@ -1226,6 +1904,17 @@ class ObjectSummaryIndexer:
             for fut in asyncio.as_completed(tasks):
                 res = await fut
                 self._record_s2_result(res, totals, pending_delta)
+                if self._status_generation is not None:
+                    index_status.update(
+                        "OBJECT_SUMMARY",
+                        self._status_generation,
+                        phase="S2",
+                        note=status_note,
+                        done=totals.processed,
+                        total=public_total,
+                        failed=self._status_failed + totals.failed,
+                        deferred=self._status_deferred,
+                    )
                 if getattr(res, "embedding_unavailable", False):
                     # First known outage: stop the whole pass with one line
                     # instead of a traceback per object. The finally cancels the
@@ -1276,10 +1965,47 @@ class ObjectSummaryIndexer:
             _format_cost(cost_amount, cost_unit, cost_source),
             _format_elapsed(time.perf_counter() - started_at),
         )
-        if not embedding_unavailable:
-            # Clean pass (endpoint was reachable throughout): recovery clears
-            # any prior degraded reason.
+        deferred = max(0, total - totals.processed)
+        if not total_is_complete:
+            # The capped page may have more work behind it; expose at least one
+            # deferred item without pretending the unknown backlog was counted.
+            deferred += 1
+        self._status_failed += totals.failed
+        self._status_deferred += deferred
+        if embedding_unavailable:
+            self._status_error_code = "provider_unavailable"
+        elif totals.failed or deferred:
+            self._status_error_code = (
+                "batch_incomplete" if not total_is_complete else "partial_failure"
+            )
+        complete = (
+            not embedding_unavailable
+            and not totals.failed
+            and not deferred
+            and total_is_complete
+        )
+        if complete:
+            # Clear only after the provider, index and full queue postconditions.
             _os_clear_degraded()
+        if self._status_generation is not None:
+            index_status.update(
+                "OBJECT_SUMMARY",
+                self._status_generation,
+                phase="S2",
+                note=status_note,
+                done=totals.processed,
+                total=public_total,
+                failed=self._status_failed,
+                deferred=self._status_deferred,
+            )
+        return _ObjectSummaryPhaseOutcome(
+            public_total,
+            totals.processed,
+            totals.failed,
+            deferred,
+            complete,
+            self._status_error_code,
+        )
 
     def _record_s2_result(
         self, res: ObjectSummaryEmbeddingResult, totals: _PhaseTotals, delta: _BatchDelta,
@@ -1356,6 +2082,53 @@ def run_single_object_summary_job(
     qualified_name: str,
     action: Literal["create", "refresh"],
     progress_cb: Optional[Callable[[str], None]] = None,
+    expected_object_hash: Optional[str] = None,
+    expected_source_type: Optional[str] = None,
+    incremental_state: Any = None,
+    max_attempts_override: Optional[int] = None,
+    embed: bool = True,
+    acquire_coordinator: bool = True,
+) -> SingleObjectJobResult:
+    """Serialize a single writer unless the caller already owns the guard."""
+    from object_summary.coordinator import current_owner, release, try_acquire
+
+    owner = f"single:{action}:{qualified_name}:{uuid.uuid4().hex}"
+    if acquire_coordinator and not try_acquire(owner):
+        return SingleObjectJobResult(
+            ok=False, qualified_name=qualified_name, action=action,
+            archive_dir=None, published=False, embedding_ok=False,
+            error=f"summary_writer_busy:{current_owner()}",
+            error_class="busy",
+        )
+    try:
+        return _run_single_object_summary_job_owned(
+            driver,
+            project_name=project_name,
+            qualified_name=qualified_name,
+            action=action,
+            progress_cb=progress_cb,
+            expected_object_hash=expected_object_hash,
+            expected_source_type=expected_source_type,
+            incremental_state=incremental_state,
+            max_attempts_override=max_attempts_override,
+            embed=embed,
+        )
+    finally:
+        if acquire_coordinator:
+            release(owner)
+
+
+def _run_single_object_summary_job_owned(
+    driver, *,
+    project_name: str,
+    qualified_name: str,
+    action: Literal["create", "refresh"],
+    progress_cb: Optional[Callable[[str], None]] = None,
+    expected_object_hash: Optional[str] = None,
+    expected_source_type: Optional[str] = None,
+    incremental_state: Any = None,
+    max_attempts_override: Optional[int] = None,
+    embed: bool = True,
 ) -> SingleObjectJobResult:
     """Manual single-object summary job entrypoint.
 
@@ -1381,19 +2154,44 @@ def run_single_object_summary_job(
         return SingleObjectJobResult(
             ok=False, qualified_name=qualified_name, action=action,
             archive_dir=None, published=False, embedding_ok=False,
-            error="object_not_found",
+            error="object_not_found", error_class="object",
         )
 
     config_name = obj_row.get("config_name") or ""
     category = obj_row.get("category") or ""
     name = obj_row.get("name") or ""
 
+    # Every newly generated meta.json should carry the hash used as its
+    # freshness baseline. Manual/startup callers may omit it; resolve a unique
+    # scope from incremental SQLite best-effort.
+    if expected_object_hash is None:
+        local_state = None
+        try:
+            state_for_lookup = incremental_state
+            if state_for_lookup is None:
+                from incremental.state import IncrementalLoadingState
+                state_for_lookup = local_state = IncrementalLoadingState(
+                    Path(settings.incremental_loading_state_path), project_name,
+                )
+            resolved = state_for_lookup.get_object_hash_by_qn(
+                qualified_name, preferred_source_type=expected_source_type,
+            )
+            if resolved is not None:
+                expected_source_type, expected_object_hash = resolved
+        except Exception:
+            logger.exception("Object hash lookup failed for %s", qualified_name)
+        finally:
+            if local_state is not None:
+                local_state.close()
+    if expected_object_hash:
+        obj_row["object_hash"] = expected_object_hash
+
     llm = get_object_summary_llm()
     if llm is None:
         return SingleObjectJobResult(
             ok=False, qualified_name=qualified_name, action=action,
             archive_dir=None, published=False, embedding_ok=False,
-            error="llm_unavailable",
+            error="llm_unavailable", error_class="configuration",
         )
 
     target_dir = os_storage.object_dir(config_name, category, name)
@@ -1407,7 +2205,22 @@ def run_single_object_summary_job(
             return SingleObjectJobResult(
                 ok=False, qualified_name=qualified_name, action=action,
                 archive_dir=None, published=False, embedding_ok=False,
-                error=f"archive_failed: {exc}",
+                error=f"archive_failed: {exc}", error_class="storage",
+            )
+        required_archive_files = (
+            os_storage.PROFILE_FILE,
+            os_storage.SUMMARY_JSON_FILE,
+            os_storage.SUMMARY_MD_FILE,
+            os_storage.META_FILE,
+        )
+        if archive_dir is None or not all(
+            (archive_dir / file_name).is_file() for file_name in required_archive_files
+        ):
+            logger.error("Refresh archive is incomplete for %s; old summary left untouched", qualified_name)
+            return SingleObjectJobResult(
+                ok=False, qualified_name=qualified_name, action=action,
+                archive_dir=archive_dir, published=False, embedding_ok=False,
+                error="archive_incomplete", error_class="storage",
             )
 
     def _restore_and_force_clear_on_failure() -> None:
@@ -1430,7 +2243,14 @@ def run_single_object_summary_job(
                     qualified_name,
                 )
 
-    max_attempts = max(1, int(settings.object_summary_generation_attempts or 1))
+    max_attempts = max(
+        1,
+        int(
+            max_attempts_override
+            if max_attempts_override is not None
+            else settings.object_summary_generation_attempts or 1
+        ),
+    )
     build: Optional[BuildAttemptResult] = None
     for attempt in range(1, max_attempts + 1):
         _emit(f"build_attempt_{attempt}")
@@ -1449,7 +2269,26 @@ def run_single_object_summary_job(
             archive_dir=archive_dir, published=False, embedding_ok=False,
             error=(build.error if build is not None else "no_build_result")
                   or "build_failed",
+            error_class=(build.error_class if build is not None else "object") or "object",
         )
+
+    # Optimistic freshness check. Scheduled recoil passes release their graph
+    # lock before LLM, so never stamp a result with a hash that changed while
+    # the profile was being generated.
+    if expected_object_hash and incremental_state is not None:
+        try:
+            current = incremental_state.get_object_hash_by_qn(
+                qualified_name, preferred_source_type=expected_source_type,
+            )
+        except Exception as exc:
+            logger.warning("Post-build object hash lookup failed for %s: %s", qualified_name, exc)
+            current = None
+        if current is None or current[1] != expected_object_hash:
+            return SingleObjectJobResult(
+                ok=False, qualified_name=qualified_name, action=action,
+                archive_dir=archive_dir, published=False, embedding_ok=False,
+                error="object_changed_during_generation", error_class="changed",
+            )
 
     _emit("write")
     try:
@@ -1460,7 +2299,7 @@ def run_single_object_summary_job(
         return SingleObjectJobResult(
             ok=False, qualified_name=qualified_name, action=action,
             archive_dir=archive_dir, published=False, embedding_ok=False,
-            error=f"write_failed: {exc}",
+            error=f"write_failed: {exc}", error_class="storage",
         )
 
     _emit("publish")
@@ -1476,7 +2315,13 @@ def run_single_object_summary_job(
         return SingleObjectJobResult(
             ok=False, qualified_name=qualified_name, action=action,
             archive_dir=archive_dir, published=False, embedding_ok=False,
-            error=f"publish_failed: {exc}",
+            error=f"publish_failed: {exc}", error_class="publish",
+        )
+
+    if not embed:
+        return SingleObjectJobResult(
+            ok=True, qualified_name=qualified_name, action=action,
+            archive_dir=archive_dir, published=True, embedding_ok=False,
         )
 
     # Embedding step. Failure here is non-fatal for the job: path and
