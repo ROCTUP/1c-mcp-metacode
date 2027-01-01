@@ -413,7 +413,8 @@ class PredefinedParser:
         return props
 
     def _parse_catalog_items(self, root, category_name: str, object_name: str, items: List[Dict]):
-        for it in root.findall("predef:Item", NS):
+        # .//: items of a group are nested in its ChildItems
+        for it in root.findall(".//predef:Item", NS):
             props = self._base_item_props(it)
             local_id = it.attrib.get("id") or _sanitize_local_id(props.get("Имя") or "")
             items.append({
@@ -424,7 +425,7 @@ class PredefinedParser:
             })
 
     def _parse_pochk_items(self, root, category_name: str, object_name: str, items: List[Dict]):
-        for it in root.findall("predef:Item", NS):
+        for it in root.findall(".//predef:Item", NS):
             props = self._base_item_props(it)
             # Тип
             raw_type = it.findtext("predef:Type/v8:Type", default="", namespaces=NS).strip()
