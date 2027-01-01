@@ -946,6 +946,15 @@ def _scan_bsl_text_impl(
             # skip leading spaces/invisibles on the line
             while kw_idx < n and _is_space_or_invisible(text[kw_idx]):
                 kw_idx += 1
+        header_idx = kw_idx
+        if at_line_start:
+            # optional modifier: "Асинх Процедура", "Async Function"
+            for modifier in ("Асинх", "Async"):
+                if _is_keyword_at(text, kw_idx, modifier):
+                    kw_idx += len(modifier)
+                    while kw_idx < n and _is_space_or_invisible(text[kw_idx]):
+                        kw_idx += 1
+                    break
         is_proc = False
         is_func = False
         if at_line_start:
@@ -953,7 +962,7 @@ def _scan_bsl_text_impl(
             is_func = _is_keyword_at(text, kw_idx, "Функция") or _is_keyword_at(text, kw_idx, "Function")
         if is_proc or is_func:
             routine_type = "Procedure" if is_proc else "Function"
-            start_idx = kw_idx
+            start_idx = header_idx
             # Accumulate header buf until ')' and optional 'Экспорт/Export' (outside strings/comments)
             header_buf: List[str] = []
             j = kw_idx
@@ -1089,7 +1098,7 @@ def _scan_bsl_text_impl(
                 "directives": pending_directives.copy(),
                 "decorator_type":   _dec[0] if _dec else "",
                 "decorator_target": _dec[1] if _dec else "",
-                "signature": header_str,
+                "signature": text[header_idx:kw_idx] + header_str,
                 "file_path": file_path_posix,
                 "line": start_line,
                 "project_name": project_name,
